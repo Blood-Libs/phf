@@ -1,0 +1,747 @@
+/// Compact zero-copy binary table codec (`PhfBytesTable`) for `PhfSet`, `PhfMap<u64>`,
+/// `PhfMap<str>`, and `AsciiCaseInsensitiveMap<{u64, str}>`.
+///
+/// Binary layout (all multi-byte integers little-endian):
+/// - `[0..4]`   magic `"PHF1"` (`0x50, 0x48, 0x46, 0x31`)
+/// - `[4]`      version (`1u8`)
+/// - `[5]`      kind (`0` = Set, `1` = MapU64, `2` = MapStr)
+/// - `[6]`      flags (bit 0 = ASCII case-insensitive keys)
+/// - `[7]`      reserved (`0u8`)
+/// - `[8..16]`  SipHash-1-3 `key: u64`
+/// - `[16..20]` `entry_count: u32` (`N`)
+/// - `[20..24]` `disps_count: u32` (`D`)
+/// - `disps`:       `D * 8` bytes (`(d1: u32, d2: u32)` pairs)
+/// - `key_offsets`: `(N + 1) * 4` bytes if `N > 0` else `0` bytes (monotonic offsets into key payload)
+/// - `key_payload`: `key_offsets[N]` bytes
+/// - if `kind == 1` (MapU64): `N * 8` bytes (`u64` values)
+/// - if `kind == 2` (MapStr): `(N + 1) * 4` bytes (`val_offsets`, if `N > 0`) + `val_payload` bytes
+///
+/// All lookup methods operate directly on `&[u8]` with zero deserialization and zero heap allocations
+/// (`@budget(max_heap_allocs: 0)`), and safely return `.None` on any truncated or malformed buffer.
+namespace phf
+
+/// Binary format magic bytes `"PHF1"`.
+pub const PHF_MAGIC_0: u8 = 0x50u8
+pub const PHF_MAGIC_1: u8 = 0x48u8
+pub const PHF_MAGIC_2: u8 = 0x46u8
+pub const PHF_MAGIC_3: u8 = 0x31u8
+
+/// Current binary table format version.
+pub const PHF_FORMAT_VERSION: u8 = 1u8
+
+/// Table kind tag: key-only set (`lookup` returns slot `u32`).
+pub const PHF_KIND_SET: u8 = 0u8
+/// Table kind tag: key -> `u64` map.
+pub const PHF_KIND_MAP_U64: u8 = 1u8
+/// Table kind tag: key -> byte/UTF-8 value map.
+pub const PHF_KIND_MAP_STR: u8 = 2u8
+
+/// Flag bit 0: ASCII case-insensitive key hashing and matching.
+pub const PHF_FLAG_ASCII_CI: u8 = 1u8
+
+/// Fixed header size in bytes.
+pub const PHF_HEADER_LEN: u64 = 24u64
+
+/// Validated binary table metadata and section offsets.
+@derive(Copy, Eq, Show)
+pub struct TableHeader {
+    pub version: u8,
+    pub kind: u8,
+    pub flags: u8,
+    pub key: u64,
+    pub entry_count: u32,
+    pub disps_count: u32,
+    pub disps_offset: u64,
+    pub key_offsets_offset: u64,
+    pub key_payload_offset: u64,
+    pub key_payload_len: u64,
+    pub values_offset: u64,
+}
+
+/// Owned, pre-validated binary PHF table wrapper around a contiguous `Vec<u8>`.
+@derive(Eq, Show)
+pub struct PhfBytesTable {
+    priv data: Vec<u8>,
+}
+
+/// Encode the common header, displacement table, key offsets, and key payload into `out`.
+priv fn encode_common_prefix(
+    mut out: std.bytes.Bytes,
+    kind: u8,
+    flags: u8,
+    key: u64,
+    disps: [(u32, u32)],
+    key_data: [u8],
+    key_spans: [(u32, u32)],
+) {
+    let n: u64 = key_spans.len
+    let d: u64 = disps.len
+
+    out.push_byte(PHF_MAGIC_0)
+    out.push_byte(PHF_MAGIC_1)
+    out.push_byte(PHF_MAGIC_2)
+    out.push_byte(PHF_MAGIC_3)
+    out.push_byte(PHF_FORMAT_VERSION)
+    out.push_byte(kind)
+    out.push_byte(flags)
+    out.push_byte(0u8)
+    out.push_u64_le(key)
+    out.push_u32_le(n.to_u32())
+    out.push_u32_le(d.to_u32())
+
+    for i in 0u64..d {
+        let pair: (u32, u32) = disps[i]
+        out.push_u32_le(pair.0)
+        out.push_u32_le(pair.1)
+    }
+
+    if n > 0u64 {
+        let cursor: u32 = 0u32
+        out.push_u32_le(0u32)
+        for i in 0u64..n {
+            cursor += key_spans[i].1
+            out.push_u32_le(cursor)
+        }
+        for i in 0u64..n {
+            let sp: (u32, u32) = key_spans[i]
+            let off: u64 = sp.0.to_u64()
+            let klen: u64 = sp.1.to_u64()
+            out.push_bytes(key_data[off..(off + klen)])
+        }
+    }
+}
+
+/// Serialize a `PhfSet` into a compact, zero-copy `"PHF1"` byte buffer.
+pub fn PhfBytesTable.encode_set(s: PhfSet) -> Vec<u8> {
+    let n: u64 = s.len()
+    let d: u64 = s.disps_view().len
+    let kd: [u8] = s.key_data_view()
+    let cap: u64 = PHF_HEADER_LEN + d * 8u64 + (if n > 0u64 { (n + 1u64) * 4u64 } else { 0u64 }) + kd.len
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    encode_common_prefix(
+        mut out,
+        PHF_KIND_SET,
+        0u8,
+        s.hash_key(),
+        s.disps_view(),
+        kd,
+        s.key_spans_view(),
+    )
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Serialize a `PhfMap<u64>` into a compact, zero-copy `"PHF1"` byte buffer.
+pub fn PhfBytesTable.encode_u64_map(m: PhfMap<u64>) -> Vec<u8> {
+    let n: u64 = m.len()
+    let d: u64 = m.disps_view().len
+    let kd: [u8] = m.key_data_view()
+    let cap: u64 = PHF_HEADER_LEN
+        + d * 8u64
+        + (if n > 0u64 { (n + 1u64) * 4u64 } else { 0u64 })
+        + kd.len
+        + n * 8u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    encode_common_prefix(
+        mut out,
+        PHF_KIND_MAP_U64,
+        0u8,
+        m.hash_key(),
+        m.disps_view(),
+        kd,
+        m.key_spans_view(),
+    )
+    let vals: [u64] = m.values_view()
+    for i in 0u64..n {
+        out.push_u64_le(vals[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Serialize a `PhfMap<str>` into a compact, zero-copy `"PHF1"` byte buffer.
+pub fn PhfBytesTable.encode_str_map(m: PhfMap<str>) -> Vec<u8> {
+    let n: u64 = m.len()
+    let d: u64 = m.disps_view().len
+    let kd: [u8] = m.key_data_view()
+    let vals: [str] = m.values_view()
+    let val_bytes_total: u64 = 0u64
+    for i in 0u64..n {
+        val_bytes_total += vals[i].len()
+    }
+    let cap: u64 = PHF_HEADER_LEN
+        + d * 8u64
+        + (if n > 0u64 { (n + 1u64) * 8u64 } else { 0u64 })
+        + kd.len
+        + val_bytes_total
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    encode_common_prefix(
+        mut out,
+        PHF_KIND_MAP_STR,
+        0u8,
+        m.hash_key(),
+        m.disps_view(),
+        kd,
+        m.key_spans_view(),
+    )
+    if n > 0u64 {
+        let cursor: u32 = 0u32
+        out.push_u32_le(0u32)
+        for i in 0u64..n {
+            cursor += vals[i].len().to_u32()
+            out.push_u32_le(cursor)
+        }
+        for i in 0u64..n {
+            let vb: [u8] = vals[i]
+            out.push_bytes(vb)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Serialize an `AsciiCaseInsensitiveMap<u64>` into a compact, zero-copy `"PHF1"` byte buffer.
+pub fn PhfBytesTable.encode_uncased_u64_map(m: AsciiCaseInsensitiveMap<u64>) -> Vec<u8> {
+    let n: u64 = m.len()
+    let d: u64 = m.disps_view().len
+    let kd: [u8] = m.key_data_view()
+    let cap: u64 = PHF_HEADER_LEN
+        + d * 8u64
+        + (if n > 0u64 { (n + 1u64) * 4u64 } else { 0u64 })
+        + kd.len
+        + n * 8u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    encode_common_prefix(
+        mut out,
+        PHF_KIND_MAP_U64,
+        PHF_FLAG_ASCII_CI,
+        m.hash_key(),
+        m.disps_view(),
+        kd,
+        m.key_spans_view(),
+    )
+    let vals: [u64] = m.values_view()
+    for i in 0u64..n {
+        out.push_u64_le(vals[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Serialize an `AsciiCaseInsensitiveMap<str>` into a compact, zero-copy `"PHF1"` byte buffer.
+pub fn PhfBytesTable.encode_uncased_str_map(m: AsciiCaseInsensitiveMap<str>) -> Vec<u8> {
+    let n: u64 = m.len()
+    let d: u64 = m.disps_view().len
+    let kd: [u8] = m.key_data_view()
+    let vals: [str] = m.values_view()
+    let val_bytes_total: u64 = 0u64
+    for i in 0u64..n {
+        val_bytes_total += vals[i].len()
+    }
+    let cap: u64 = PHF_HEADER_LEN
+        + d * 8u64
+        + (if n > 0u64 { (n + 1u64) * 8u64 } else { 0u64 })
+        + kd.len
+        + val_bytes_total
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    encode_common_prefix(
+        mut out,
+        PHF_KIND_MAP_STR,
+        PHF_FLAG_ASCII_CI,
+        m.hash_key(),
+        m.disps_view(),
+        kd,
+        m.key_spans_view(),
+    )
+    if n > 0u64 {
+        let cursor: u32 = 0u32
+        out.push_u32_le(0u32)
+        for i in 0u64..n {
+            cursor += vals[i].len().to_u32()
+            out.push_u32_le(cursor)
+        }
+        for i in 0u64..n {
+            let vb: [u8] = vals[i]
+            out.push_bytes(vb)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Exhaustively validate a `"PHF1"` binary buffer and return its `TableHeader`.
+/// Checks magic, version, kind, flags, exact section lengths, and monotonic offsets without allocating.
+pub fn PhfBytesTable.validate(buf: [u8]) -> TableHeader fails { PhfError } {
+    if buf.len < PHF_HEADER_LEN {
+        fail PhfError.TruncatedInput { expected: PHF_HEADER_LEN, actual: buf.len }
+    }
+    if buf[0] != PHF_MAGIC_0
+        || buf[1] != PHF_MAGIC_1
+        || buf[2] != PHF_MAGIC_2
+        || buf[3] != PHF_MAGIC_3
+    {
+        fail PhfError.InvalidMagic
+    }
+    let version: u8 = buf[4]
+    if version != PHF_FORMAT_VERSION {
+        fail PhfError.UnsupportedVersion { version }
+    }
+    let kind: u8 = buf[5]
+    if kind > PHF_KIND_MAP_STR {
+        fail PhfError.CorruptTable { reason: "unknown table kind" }
+    }
+    let flags: u8 = buf[6]
+    if (flags & (~PHF_FLAG_ASCII_CI)) != 0u8 {
+        fail PhfError.CorruptTable { reason: "unknown header flags" }
+    }
+    if buf[7] != 0u8 {
+        fail PhfError.CorruptTable { reason: "non-zero reserved header byte" }
+    }
+
+    let key: u64 = std.bytes.load_u64_le(buf, 8u64)
+    let entry_count: u32 = std.bytes.load_u32_le(buf, 16u64)
+    let disps_count: u32 = std.bytes.load_u32_le(buf, 20u64)
+    let n: u64 = entry_count.to_u64()
+    let d: u64 = disps_count.to_u64()
+
+    if n > 0u64 && d == 0u64 {
+        fail PhfError.CorruptTable { reason: "non-empty table has zero displacements" }
+    }
+
+    let disps_offset: u64 = PHF_HEADER_LEN
+    let disps_bytes: u64 = d * 8u64
+    if disps_bytes > buf.len - disps_offset {
+        fail PhfError.TruncatedInput { expected: disps_offset + disps_bytes, actual: buf.len }
+    }
+
+    let key_offsets_offset: u64 = disps_offset + disps_bytes
+    let key_offsets_bytes: u64 = if n > 0u64 { (n + 1u64) * 4u64 } else { 0u64 }
+    if key_offsets_bytes > buf.len - key_offsets_offset {
+        fail PhfError.TruncatedInput {
+            expected: key_offsets_offset + key_offsets_bytes,
+            actual: buf.len,
+        }
+    }
+
+    let key_payload_offset: u64 = key_offsets_offset + key_offsets_bytes
+    let key_payload_len: u64 = if n == 0u64 {
+        0u64
+    } else {
+        let first_off: u32 = std.bytes.load_u32_le(buf, key_offsets_offset)
+        if first_off != 0u32 {
+            fail PhfError.CorruptTable { reason: "key_offsets[0] must be 0" }
+        }
+        let prev: u32 = 0u32
+        for i in 1u64..=n {
+            let cur: u32 = std.bytes.load_u32_le(buf, key_offsets_offset + i * 4u64)
+            if cur < prev {
+                fail PhfError.CorruptTable { reason: "key_offsets is not monotonic" }
+            }
+            prev = cur
+        }
+        prev.to_u64()
+    }
+
+    if key_payload_len > buf.len - key_payload_offset {
+        fail PhfError.TruncatedInput {
+            expected: key_payload_offset + key_payload_len,
+            actual: buf.len,
+        }
+    }
+
+    let values_offset: u64 = key_payload_offset + key_payload_len
+    let remaining: u64 = buf.len - values_offset
+
+    if kind == PHF_KIND_SET {
+        if remaining != 0u64 {
+            fail PhfError.CorruptTable { reason: "trailing bytes after set payload" }
+        }
+    } else if kind == PHF_KIND_MAP_U64 {
+        let need: u64 = n * 8u64
+        if remaining < need {
+            fail PhfError.TruncatedInput { expected: values_offset + need, actual: buf.len }
+        }
+        if remaining != need {
+            fail PhfError.CorruptTable { reason: "trailing bytes after u64 value table" }
+        }
+    } else {
+        let val_offsets_bytes: u64 = if n > 0u64 { (n + 1u64) * 4u64 } else { 0u64 }
+        if remaining < val_offsets_bytes {
+            fail PhfError.TruncatedInput {
+                expected: values_offset + val_offsets_bytes,
+                actual: buf.len,
+            }
+        }
+        let val_payload_len: u64 = if n == 0u64 {
+            0u64
+        } else {
+            let first_v: u32 = std.bytes.load_u32_le(buf, values_offset)
+            if first_v != 0u32 {
+                fail PhfError.CorruptTable { reason: "val_offsets[0] must be 0" }
+            }
+            let prev_v: u32 = 0u32
+            for i in 1u64..=n {
+                let cur_v: u32 = std.bytes.load_u32_le(buf, values_offset + i * 4u64)
+                if cur_v < prev_v {
+                    fail PhfError.CorruptTable { reason: "val_offsets is not monotonic" }
+                }
+                prev_v = cur_v
+            }
+            prev_v.to_u64()
+        }
+        let total_val_bytes: u64 = val_offsets_bytes + val_payload_len
+        if remaining < total_val_bytes {
+            fail PhfError.TruncatedInput {
+                expected: values_offset + total_val_bytes,
+                actual: buf.len,
+            }
+        }
+        if remaining != total_val_bytes {
+            fail PhfError.CorruptTable { reason: "trailing bytes after str value payload" }
+        }
+    }
+
+    TableHeader {
+        version,
+        kind,
+        flags,
+        key,
+        entry_count,
+        disps_count,
+        disps_offset,
+        key_offsets_offset,
+        key_payload_offset,
+        key_payload_len,
+        values_offset,
+    }
+}
+
+/// Fast zero-alloc header & section-bounds check used internally by zero-copy `lookup` paths.
+@inline
+priv fn fast_header_check(buf: [u8]) -> Option<TableHeader> {
+    if buf.len < PHF_HEADER_LEN {
+        return Option<TableHeader>.None
+    }
+    if buf[0] != PHF_MAGIC_0
+        || buf[1] != PHF_MAGIC_1
+        || buf[2] != PHF_MAGIC_2
+        || buf[3] != PHF_MAGIC_3
+    {
+        return Option<TableHeader>.None
+    }
+    let version: u8 = buf[4]
+    let kind: u8 = buf[5]
+    let flags: u8 = buf[6]
+    if version != PHF_FORMAT_VERSION
+        || kind > PHF_KIND_MAP_STR
+        || (flags & (~PHF_FLAG_ASCII_CI)) != 0u8
+        || buf[7] != 0u8
+    {
+        return Option<TableHeader>.None
+    }
+
+    let key: u64 = std.bytes.load_u64_le(buf, 8u64)
+    let entry_count: u32 = std.bytes.load_u32_le(buf, 16u64)
+    let disps_count: u32 = std.bytes.load_u32_le(buf, 20u64)
+    let n: u64 = entry_count.to_u64()
+    let d: u64 = disps_count.to_u64()
+    if n == 0u64 || d == 0u64 {
+        return Option<TableHeader>.None
+    }
+
+    let disps_bytes: u64 = d * 8u64
+    if disps_bytes > buf.len - PHF_HEADER_LEN {
+        return Option<TableHeader>.None
+    }
+    let key_offsets_offset: u64 = PHF_HEADER_LEN + disps_bytes
+    let key_offsets_bytes: u64 = (n + 1u64) * 4u64
+    if key_offsets_bytes > buf.len - key_offsets_offset {
+        return Option<TableHeader>.None
+    }
+    let key_payload_offset: u64 = key_offsets_offset + key_offsets_bytes
+    if std.bytes.load_u32_le(buf, key_offsets_offset) != 0u32 {
+        return Option<TableHeader>.None
+    }
+    let key_payload_len: u64 = std.bytes.load_u32_le(buf, key_offsets_offset + n * 4u64).to_u64()
+    if key_payload_len > buf.len - key_payload_offset {
+        return Option<TableHeader>.None
+    }
+    let values_offset: u64 = key_payload_offset + key_payload_len
+    Option<TableHeader>.Some(TableHeader {
+        version,
+        kind,
+        flags,
+        key,
+        entry_count,
+        disps_count,
+        disps_offset: PHF_HEADER_LEN,
+        key_offsets_offset,
+        key_payload_offset,
+        key_payload_len,
+        values_offset,
+    })
+}
+
+/// Core zero-copy, zero-allocation slot lookup over an already checked `TableHeader`.
+@inline
+priv fn lookup_with_header(buf: [u8], hdr: TableHeader, key: [u8]) -> Option<u32> {
+    let n: u64 = hdr.entry_count.to_u64()
+    let d: u64 = hdr.disps_count.to_u64()
+    let ascii_ci: bool = (hdr.flags & PHF_FLAG_ASCII_CI) != 0u8
+    let h: Hashes = if ascii_ci {
+        siphash13_ascii_lower(hdr.key, key)
+    } else {
+        siphash13(hdr.key, key)
+    }
+    let d_idx: u64 = h.g.to_u64() % d
+    let d_off: u64 = hdr.disps_offset + d_idx * 8u64
+    let d1: u32 = std.bytes.load_u32_le(buf, d_off)
+    let d2: u32 = std.bytes.load_u32_le(buf, d_off + 4u64)
+    let slot_u64: u64 = displace(h.f1, h.f2, d1, d2).to_u64() % n
+
+    let k_start: u64 = std.bytes.load_u32_le(buf, hdr.key_offsets_offset + slot_u64 * 4u64).to_u64()
+    let k_end: u64 = std.bytes.load_u32_le(buf, hdr.key_offsets_offset + (slot_u64 + 1u64) * 4u64).to_u64()
+    if k_start > k_end || k_end > hdr.key_payload_len {
+        return Option<u32>.None
+    }
+    if (k_end - k_start) != key.len {
+        return Option<u32>.None
+    }
+    let stored: [u8] = buf[(hdr.key_payload_offset + k_start)..(hdr.key_payload_offset + k_end)]
+    let matched: bool = if ascii_ci {
+        eq_ignore_ascii_case_bytes(stored, key)
+    } else {
+        std.bytes.eq(stored, key)
+    }
+    if matched {
+        Option<u32>.Some(slot_u64.to_u32())
+    } else {
+        Option<u32>.None
+    }
+}
+
+/// Zero-copy, zero-allocation O(1) lookup directly on a `"PHF1"` byte slice.
+/// Returns `.Some(slot)` on hit, or `.None` on miss or malformed/truncated buffer.
+@inline
+pub fn PhfBytesTable.lookup(buf: [u8], key: [u8]) -> Option<u32> {
+    if fast_header_check(buf) is .Some(hdr) {
+        lookup_with_header(buf, hdr, key)
+    } else {
+        Option<u32>.None
+    }
+}
+
+/// Zero-copy, zero-allocation O(1) lookup directly on a `"PHF1"` byte slice for UTF-8 string `key`.
+@inline
+pub fn PhfBytesTable.lookup_str(buf: [u8], key: str) -> Option<u32> {
+    let kb: [u8] = key
+    PhfBytesTable.lookup(buf, kb)
+}
+
+/// Zero-copy, zero-allocation O(1) `u64` value lookup directly on a `PHF_KIND_MAP_U64` buffer.
+@inline
+pub fn PhfBytesTable.lookup_u64(buf: [u8], key: [u8]) -> Option<u64> {
+    let .Some(hdr) = fast_header_check(buf) else { return Option<u64>.None }
+    if hdr.kind != PHF_KIND_MAP_U64 {
+        return Option<u64>.None
+    }
+    let need: u64 = hdr.entry_count.to_u64() * 8u64
+    if need > buf.len - hdr.values_offset {
+        return Option<u64>.None
+    }
+    let .Some(slot) = lookup_with_header(buf, hdr, key) else { return Option<u64>.None }
+    let v_off: u64 = hdr.values_offset + slot.to_u64() * 8u64
+    Option<u64>.Some(std.bytes.load_u64_le(buf, v_off))
+}
+
+/// Zero-copy, zero-allocation O(1) `u64` value lookup for UTF-8 string `key`.
+@inline
+pub fn PhfBytesTable.lookup_u64_str(buf: [u8], key: str) -> Option<u64> {
+    let kb: [u8] = key
+    PhfBytesTable.lookup_u64(buf, kb)
+}
+
+/// Zero-copy, zero-allocation O(1) byte-slice value lookup directly on a `PHF_KIND_MAP_STR` buffer.
+/// The returned `[u8]` borrows directly from `buf`.
+@inline
+pub fn PhfBytesTable.lookup_value_bytes(buf: [u8], key: [u8]) -> Option<[u8]> {
+    let .Some(hdr) = fast_header_check(buf) else { return Option<[u8]>.None }
+    if hdr.kind != PHF_KIND_MAP_STR {
+        return Option<[u8]>.None
+    }
+    let n: u64 = hdr.entry_count.to_u64()
+    let val_offsets_bytes: u64 = (n + 1u64) * 4u64
+    if val_offsets_bytes > buf.len - hdr.values_offset {
+        return Option<[u8]>.None
+    }
+    let val_payload_offset: u64 = hdr.values_offset + val_offsets_bytes
+    let val_payload_len: u64 = std.bytes.load_u32_le(buf, hdr.values_offset + n * 4u64).to_u64()
+    if val_payload_len > buf.len - val_payload_offset {
+        return Option<[u8]>.None
+    }
+    let .Some(slot) = lookup_with_header(buf, hdr, key) else { return Option<[u8]>.None }
+    let s: u64 = slot.to_u64()
+    let v_start: u64 = std.bytes.load_u32_le(buf, hdr.values_offset + s * 4u64).to_u64()
+    let v_end: u64 = std.bytes.load_u32_le(buf, hdr.values_offset + (s + 1u64) * 4u64).to_u64()
+    if v_start > v_end || v_end > val_payload_len {
+        return Option<[u8]>.None
+    }
+    Option<[u8]>.Some(buf[(val_payload_offset + v_start)..(val_payload_offset + v_end)])
+}
+
+/// Zero-copy O(1) UTF-8 string value lookup on a `PHF_KIND_MAP_STR` buffer (returns owned `str`).
+pub fn PhfBytesTable.lookup_value_str(buf: [u8], key: str) -> Option<str> fails { PhfError } {
+    let kb: [u8] = key
+    if PhfBytesTable.lookup_value_bytes(buf, kb) is .Some(vb) {
+        let s: str = std.text.from_utf8_slice(vb) catch {
+            std.Malformed { .. } => fail PhfError.InvalidUtf8,
+        }
+        Option<str>.Some(s)
+    } else {
+        Option<str>.None
+    }
+}
+
+/// Return the number of entries encoded in a `"PHF1"` buffer without allocating.
+@inline
+pub fn PhfBytesTable.entry_count(buf: [u8]) -> Option<u32> {
+    if buf.len < PHF_HEADER_LEN {
+        return Option<u32>.None
+    }
+    if buf[0] != PHF_MAGIC_0
+        || buf[1] != PHF_MAGIC_1
+        || buf[2] != PHF_MAGIC_2
+        || buf[3] != PHF_MAGIC_3
+        || buf[4] != PHF_FORMAT_VERSION
+    {
+        return Option<u32>.None
+    }
+    Option<u32>.Some(std.bytes.load_u32_le(buf, 16u64))
+}
+
+/// Borrow the stored key bytes at `slot` directly from `buf` without allocating.
+@inline
+pub fn PhfBytesTable.key_bytes_at(buf: [u8], slot: u32) -> Option<[u8]> {
+    let .Some(hdr) = fast_header_check(buf) else { return Option<[u8]>.None }
+    let s: u64 = slot.to_u64()
+    if s >= hdr.entry_count.to_u64() {
+        return Option<[u8]>.None
+    }
+    let k_start: u64 = std.bytes.load_u32_le(buf, hdr.key_offsets_offset + s * 4u64).to_u64()
+    let k_end: u64 = std.bytes.load_u32_le(buf, hdr.key_offsets_offset + (s + 1u64) * 4u64).to_u64()
+    if k_start > k_end || k_end > hdr.key_payload_len {
+        return Option<[u8]>.None
+    }
+    Option<[u8]>.Some(buf[(hdr.key_payload_offset + k_start)..(hdr.key_payload_offset + k_end)])
+}
+
+/// Helper to unpack `disps`, `key_data`, and `key_spans` from a validated buffer.
+priv fn decode_common_parts(
+    buf: [u8],
+    hdr: TableHeader,
+) -> (Vec<(u32, u32)>, Vec<u8>, Vec<(u32, u32)>) {
+    let n: u64 = hdr.entry_count.to_u64()
+    let d: u64 = hdr.disps_count.to_u64()
+    let disps: Vec<(u32, u32)> = Vec.with_capacity<(u32, u32)>(d)
+    for i in 0u64..d {
+        let off: u64 = hdr.disps_offset + i * 8u64
+        let d1: u32 = std.bytes.load_u32_le(buf, off)
+        let d2: u32 = std.bytes.load_u32_le(buf, off + 4u64)
+        disps.push((d1, d2))
+    }
+    let key_data: Vec<u8> = std.slice.to_vec(
+        buf[hdr.key_payload_offset..(hdr.key_payload_offset + hdr.key_payload_len)],
+    )
+    let key_spans: Vec<(u32, u32)> = Vec.with_capacity<(u32, u32)>(n)
+    for i in 0u64..n {
+        let k_start: u32 = std.bytes.load_u32_le(buf, hdr.key_offsets_offset + i * 4u64)
+        let k_end: u32 = std.bytes.load_u32_le(buf, hdr.key_offsets_offset + (i + 1u64) * 4u64)
+        key_spans.push((k_start, k_end - k_start))
+    }
+    (disps, key_data, key_spans)
+}
+
+/// Hydrate a `PhfSet` from a `"PHF1"` binary buffer (`kind == PHF_KIND_SET`, `flags == 0`).
+pub fn PhfBytesTable.decode_set(buf: [u8]) -> PhfSet fails { PhfError } {
+    let hdr: TableHeader = PhfBytesTable.validate(buf)?
+    if hdr.kind != PHF_KIND_SET || hdr.flags != 0u8 {
+        fail PhfError.CorruptTable { reason: "expected case-sensitive PHF_KIND_SET table" }
+    }
+    let (disps, key_data, key_spans) = decode_common_parts(buf, hdr)
+    PhfSet.from_raw(hdr.key, move disps, move key_data, move key_spans)?
+}
+
+/// Hydrate a `PhfMap<u64>` from a `"PHF1"` binary buffer (`kind == PHF_KIND_MAP_U64`, `flags == 0`).
+pub fn PhfBytesTable.decode_u64_map(buf: [u8]) -> PhfMap<u64> fails { PhfError } {
+    let hdr: TableHeader = PhfBytesTable.validate(buf)?
+    if hdr.kind != PHF_KIND_MAP_U64 || hdr.flags != 0u8 {
+        fail PhfError.CorruptTable { reason: "expected case-sensitive PHF_KIND_MAP_U64 table" }
+    }
+    let (disps, key_data, key_spans) = decode_common_parts(buf, hdr)
+    let n: u64 = hdr.entry_count.to_u64()
+    let values: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        values.push(std.bytes.load_u64_le(buf, hdr.values_offset + i * 8u64))
+    }
+    PhfMap.from_raw(hdr.key, move disps, move key_data, move key_spans, move values)?
+}
+
+/// Hydrate a `PhfMap<str>` from a `"PHF1"` binary buffer (`kind == PHF_KIND_MAP_STR`, `flags == 0`).
+pub fn PhfBytesTable.decode_str_map(buf: [u8]) -> PhfMap<str> fails { PhfError } {
+    let hdr: TableHeader = PhfBytesTable.validate(buf)?
+    if hdr.kind != PHF_KIND_MAP_STR || hdr.flags != 0u8 {
+        fail PhfError.CorruptTable { reason: "expected case-sensitive PHF_KIND_MAP_STR table" }
+    }
+    let (disps, key_data, key_spans) = decode_common_parts(buf, hdr)
+    let n: u64 = hdr.entry_count.to_u64()
+    let val_payload_offset: u64 = hdr.values_offset + (if n > 0u64 { (n + 1u64) * 4u64 } else { 0u64 })
+    let values: Vec<str> = Vec.with_capacity<str>(n)
+    for i in 0u64..n {
+        let v_start: u64 = std.bytes.load_u32_le(buf, hdr.values_offset + i * 4u64).to_u64()
+        let v_end: u64 = std.bytes.load_u32_le(buf, hdr.values_offset + (i + 1u64) * 4u64).to_u64()
+        let s: str = std.text.from_utf8_slice(
+            buf[(val_payload_offset + v_start)..(val_payload_offset + v_end)],
+        ) catch {
+            std.Malformed { .. } => fail PhfError.InvalidUtf8,
+        }
+        values.push(s)
+    }
+    PhfMap.from_raw(hdr.key, move disps, move key_data, move key_spans, move values)?
+}
+
+/// Wrap an owned `Vec<u8>` as a validated `PhfBytesTable`.
+pub fn PhfBytesTable.from_vec(move data: Vec<u8>) -> PhfBytesTable fails { PhfError } {
+    let _ = PhfBytesTable.validate(data.view_of())?
+    PhfBytesTable { data }
+}
+
+/// Borrow the underlying contiguous `"PHF1"` byte buffer.
+@inline
+pub fn PhfBytesTable.as_bytes(t: PhfBytesTable) -> [u8] {
+    t.data.view_of()
+}
+
+/// Total serialized byte length of the table.
+@inline
+pub fn PhfBytesTable.byte_len(t: PhfBytesTable) -> u64 {
+    t.data.len()
+}
+
+/// Number of entries in the table.
+@inline
+pub fn PhfBytesTable.len(t: PhfBytesTable) -> u64 {
+    (PhfBytesTable.entry_count(t.data.view_of()) ?? 0u32).to_u64()
+}
+
+/// Zero-allocation O(1) slot lookup on an owned `PhfBytesTable`.
+@inline
+pub fn PhfBytesTable.get_slot(t: PhfBytesTable, key: [u8]) -> Option<u32> {
+    PhfBytesTable.lookup(t.data.view_of(), key)
+}
+
+/// Zero-allocation O(1) `u64` value lookup on an owned `PhfBytesTable`.
+@inline
+pub fn PhfBytesTable.get_u64(t: PhfBytesTable, key: [u8]) -> Option<u64> {
+    PhfBytesTable.lookup_u64(t.data.view_of(), key)
+}
+
+/// Zero-allocation O(1) byte-slice value lookup on an owned `PhfBytesTable`.
+@inline
+pub fn PhfBytesTable.get_value_bytes(t: PhfBytesTable, key: [u8]) -> Option<[u8]> {
+    PhfBytesTable.lookup_value_bytes(t.data.view_of(), key)
+}

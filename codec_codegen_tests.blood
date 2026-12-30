@@ -1,0 +1,342 @@
+/// Tests for `PhfBytesTable` zero-copy binary codec (roundtrips, corruption handling, zero-alloc
+/// lookups) and `emit_blood_const_table` / `emit_blood_const_set` / `emit_blood_const_bytes_table`.
+namespace phf
+
+test "PhfBytesTable roundtrips empty, singleton, and 200-entry PhfSet" {
+    let empty_buf: Vec<u8> = PhfBytesTable.encode_set(PhfSet.empty())
+    let empty_hdr: TableHeader = PhfBytesTable.validate(empty_buf.view_of())?
+    assert empty_hdr.entry_count == 0u32 && empty_hdr.kind == PHF_KIND_SET
+    assert PhfBytesTable.lookup_str(empty_buf.view_of(), "any") == .None
+    let dec_empty: PhfSet = PhfBytesTable.decode_set(empty_buf.view_of())?
+    assert dec_empty.is_empty()
+
+    let keys: Vec<str> = Vec.with_capacity<str>(200u64)
+    for i in 0u64..200u64 {
+        keys.push("set_entry_$i")
+    }
+    let orig: PhfSet = PhfSet.from_strs(keys.view_of())?
+    let buf: Vec<u8> = PhfBytesTable.encode_set(orig)
+    let hdr: TableHeader = PhfBytesTable.validate(buf.view_of())?
+    assert hdr.entry_count == 200u32 && hdr.kind == PHF_KIND_SET && hdr.flags == 0u8
+
+    for i in 0u64..200u64 {
+        let slot_orig: Option<u32> = orig.get_index(keys[i])
+        let slot_bin: Option<u32> = PhfBytesTable.lookup_str(buf.view_of(), keys[i])
+        assert slot_bin == slot_orig
+        assert slot_bin.is_some()
+    }
+    assert PhfBytesTable.lookup_str(buf.view_of(), "set_entry_9999") == .None
+
+    let hydrated: PhfSet = PhfBytesTable.decode_set(buf.view_of())?
+    assert hydrated.len() == 200u64
+    assert hydrated.is_subset(orig) && orig.is_subset(hydrated)
+}
+
+test "PhfBytesTable roundtrips PhfMap<u64> and PhfMap<str> with zero-copy value lookups" {
+    let m64: PhfMap<u64> = PhfMap.from_entries([
+        ("zero", 0u64),
+        ("answer", 42u64),
+        ("max", std.u64.MAX),
+        ("empty_key_next", 9876543210u64),
+        ("", 12345u64),
+    ])?
+    let buf64: Vec<u8> = PhfBytesTable.encode_u64_map(m64)
+    let tbl64: PhfBytesTable = PhfBytesTable.from_vec(buf64.clone())?
+    assert tbl64.len() == 5u64 && tbl64.byte_len() == buf64.len()
+    assert PhfBytesTable.lookup_u64_str(buf64.view_of(), "zero") == .Some(0u64)
+    assert PhfBytesTable.lookup_u64_str(buf64.view_of(), "answer") == .Some(42u64)
+    assert PhfBytesTable.lookup_u64_str(buf64.view_of(), "max") == .Some(std.u64.MAX)
+    assert PhfBytesTable.lookup_u64_str(buf64.view_of(), "") == .Some(12345u64)
+    assert PhfBytesTable.lookup_u64_str(buf64.view_of(), "missing") == .None
+    assert tbl64.get_u64(b"answer") == .Some(42u64)
+
+    let dec64: PhfMap<u64> = PhfBytesTable.decode_u64_map(buf64.view_of())?
+    assert dec64.len() == 5u64
+    assert dec64.get_str_cloned("max") == .Some(std.u64.MAX)
+
+    let mstr: PhfMap<str> = PhfMap.from_entries([
+        ("br", "Brasil — São Paulo"),
+        ("jp", "日本"),
+        ("empty_val", ""),
+        ("k", "v"),
+    ])?
+    let buf_str: Vec<u8> = PhfBytesTable.encode_str_map(mstr)
+    let tbl_str: PhfBytesTable = PhfBytesTable.from_vec(buf_str.clone())?
+    assert PhfBytesTable.lookup_value_str(buf_str.view_of(), "br")? == .Some("Brasil — São Paulo")
+    assert PhfBytesTable.lookup_value_str(buf_str.view_of(), "jp")? == .Some("日本")
+    assert PhfBytesTable.lookup_value_str(buf_str.view_of(), "empty_val")? == .Some("")
+    assert PhfBytesTable.lookup_value_str(buf_str.view_of(), "missing")? == .None
+    if tbl_str.get_value_bytes(b"k") is .Some(vb) {
+        assert std.bytes.eq(vb, b"v")
+    } else {
+        assert false
+    }
+
+    let dec_str: PhfMap<str> = PhfBytesTable.decode_str_map(buf_str.view_of())?
+    assert dec_str.get_str_cloned("jp") == .Some("日本")
+}
+
+test "PhfBytesTable supports ASCII case-insensitive zero-copy tables" {
+    let ci_u64: AsciiCaseInsensitiveMap<u64> = AsciiCaseInsensitiveMap.from_entries([
+        ("Content-Type", 101u64),
+        ("Accept", 102u64),
+        ("Host", 103u64),
+    ])?
+    let b1: Vec<u8> = PhfBytesTable.encode_uncased_u64_map(ci_u64)
+    let h1: TableHeader = PhfBytesTable.validate(b1.view_of())?
+    assert (h1.flags & PHF_FLAG_ASCII_CI) != 0u8
+    assert PhfBytesTable.lookup_u64_str(b1.view_of(), "content-type") == .Some(101u64)
+    assert PhfBytesTable.lookup_u64_str(b1.view_of(), "CONTENT-TYPE") == .Some(101u64)
+    assert PhfBytesTable.lookup_u64_str(b1.view_of(), "hOsT") == .Some(103u64)
+    assert PhfBytesTable.lookup_u64_str(b1.view_of(), "unknown") == .None
+
+    let ci_str: AsciiCaseInsensitiveMap<str> = AsciiCaseInsensitiveMap.from_entries([
+        ("GET", "read"),
+        ("POST", "write"),
+    ])?
+    let b2: Vec<u8> = PhfBytesTable.encode_uncased_str_map(ci_str)
+    assert PhfBytesTable.lookup_value_str(b2.view_of(), "get")? == .Some("read")
+    assert PhfBytesTable.lookup_value_str(b2.view_of(), "PoSt")? == .Some("write")
+    assert PhfBytesTable.lookup_value_str(b2.view_of(), "DELETE")? == .None
+}
+
+test "PhfBytesTable rejects malformed, truncated, and corrupted buffers without trapping" {
+    // Empty and short buffers
+    let r_empty: Result<TableHeader, PhfError> = try PhfBytesTable.validate([])
+    assert r_empty is .Err(.TruncatedInput { .. })
+    assert PhfBytesTable.lookup([], b"a") == .None
+
+    let short_hdr: [u8; 10] = [0x50u8, 0x48u8, 0x46u8, 0x31u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let r_short: Result<TableHeader, PhfError> = try PhfBytesTable.validate(short_hdr)
+    assert r_short is .Err(.TruncatedInput { .. })
+    assert PhfBytesTable.lookup(short_hdr, b"a") == .None
+
+    // Build a valid table and mutate each header/body field to test rejection
+    let m: PhfMap<u64> = PhfMap.from_entries([("alpha", 1u64), ("beta", 2u64)])?
+    let good: Vec<u8> = PhfBytesTable.encode_u64_map(m)
+
+    // Wrong magic
+    let bad_magic: Vec<u8> = good.clone()
+    bad_magic[0] = 0x58u8
+    let r_mag: Result<TableHeader, PhfError> = try PhfBytesTable.validate(bad_magic.view_of())
+    assert r_mag == .Err(.InvalidMagic)
+    assert PhfBytesTable.lookup(bad_magic.view_of(), b"alpha") == .None
+
+    // Unsupported version
+    let bad_ver: Vec<u8> = good.clone()
+    bad_ver[4] = 9u8
+    let r_ver: Result<TableHeader, PhfError> = try PhfBytesTable.validate(bad_ver.view_of())
+    assert r_ver == .Err(.UnsupportedVersion { version: 9u8 })
+    assert PhfBytesTable.lookup(bad_ver.view_of(), b"alpha") == .None
+
+    // Invalid kind
+    let bad_kind: Vec<u8> = good.clone()
+    bad_kind[5] = 7u8
+    let r_kind: Result<TableHeader, PhfError> = try PhfBytesTable.validate(bad_kind.view_of())
+    assert r_kind is .Err(.CorruptTable { .. })
+    assert PhfBytesTable.lookup_u64(bad_kind.view_of(), b"alpha") == .None
+
+    // Invalid flags
+    let bad_flags: Vec<u8> = good.clone()
+    bad_flags[6] = 0x80u8
+    let r_flags: Result<TableHeader, PhfError> = try PhfBytesTable.validate(bad_flags.view_of())
+    assert r_flags is .Err(.CorruptTable { .. })
+
+    // Non-zero reserved byte
+    let bad_res: Vec<u8> = good.clone()
+    bad_res[7] = 1u8
+    let r_res: Result<TableHeader, PhfError> = try PhfBytesTable.validate(bad_res.view_of())
+    assert r_res is .Err(.CorruptTable { .. })
+
+    // Zero disps for non-empty table
+    let bad_disps: Vec<u8> = good.clone()
+    bad_disps[20] = 0u8
+    bad_disps[21] = 0u8
+    bad_disps[22] = 0u8
+    bad_disps[23] = 0u8
+    let r_disps: Result<TableHeader, PhfError> = try PhfBytesTable.validate(bad_disps.view_of())
+    assert r_disps is .Err(.CorruptTable { .. })
+    assert PhfBytesTable.lookup(bad_disps.view_of(), b"alpha") == .None
+
+    // Truncated at every prefix length `0..good.len()`
+    let n_good: u64 = good.len()
+    for cut in 0u64..n_good {
+        let prefix: [u8] = good.view_of()[0u64..cut]
+        let rv: Result<TableHeader, PhfError> = try PhfBytesTable.validate(prefix)
+        assert rv.is_err()
+        let _ = PhfBytesTable.lookup(prefix, b"alpha")
+        let _ = PhfBytesTable.lookup_u64(prefix, b"alpha")
+        let _ = PhfBytesTable.lookup_value_bytes(prefix, b"alpha")
+    }
+
+    // Trailing garbage byte
+    let trailing: Vec<u8> = good.clone()
+    trailing.push(0x99u8)
+    let r_trail: Result<TableHeader, PhfError> = try PhfBytesTable.validate(trailing.view_of())
+    assert r_trail is .Err(.CorruptTable { .. })
+
+    // Non-monotonic key_offsets (corrupt key_offsets[0] to 5)
+    let bad_koff: Vec<u8> = good.clone()
+    let hdr_good: TableHeader = PhfBytesTable.validate(good.view_of())?
+    bad_koff[hdr_good.key_offsets_offset] = 5u8
+    let r_koff: Result<TableHeader, PhfError> = try PhfBytesTable.validate(bad_koff.view_of())
+    assert r_koff is .Err(.CorruptTable { .. })
+    assert PhfBytesTable.lookup(bad_koff.view_of(), b"alpha") == .None
+
+    // Kind mismatch on decode
+    let r_wrong_dec: Result<PhfSet, PhfError> = try PhfBytesTable.decode_set(good.view_of())
+    assert r_wrong_dec is .Err(.CorruptTable { .. })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_bytes_table_lookups(buf_set: [u8], buf_u64: [u8], buf_str: [u8]) -> bool {
+    let s1: bool = PhfBytesTable.lookup(buf_set, b"alpha").is_some()
+    let s2: bool = PhfBytesTable.lookup_str(buf_set, "missing").is_none()
+    let s3: bool = PhfBytesTable.entry_count(buf_set) == .Some(3u32)
+    let u1: bool = PhfBytesTable.lookup_u64(buf_u64, b"beta") == .Some(200u64)
+    let u2: bool = PhfBytesTable.lookup_u64_str(buf_u64, "nope") == .None
+    let v1: bool = match PhfBytesTable.lookup_value_bytes(buf_str, b"gamma") {
+        .Some(vb) => std.bytes.eq(vb, b"third"),
+        .None => false,
+    }
+    let v2: bool = PhfBytesTable.lookup_value_bytes(buf_str, b"nope").is_none()
+    let k0: bool = PhfBytesTable.key_bytes_at(buf_set, 0u32).is_some()
+    s1 && s2 && s3 && u1 && u2 && v1 && v2 && k0
+}
+
+test "PhfBytesTable lookups execute directly on [u8] with @budget(max_heap_allocs: 0)" {
+    let set_buf: Vec<u8> = PhfBytesTable.encode_set(PhfSet.from_strs(["alpha", "beta", "gamma"])?)
+    let u64_buf: Vec<u8> = PhfBytesTable.encode_u64_map(
+        PhfMap.from_entries([("alpha", 100u64), ("beta", 200u64), ("gamma", 300u64)])?,
+    )
+    let str_buf: Vec<u8> = PhfBytesTable.encode_str_map(
+        PhfMap.from_entries([("alpha", "first"), ("beta", "second"), ("gamma", "third")])?,
+    )
+    assert zero_alloc_bytes_table_lookups(set_buf.view_of(), u64_buf.view_of(), str_buf.view_of())
+}
+
+test "emit_blood_const_table, emit_blood_const_set, and emit_blood_const_bytes_table output valid Blood source" {
+    let code: str = emit_blood_const_table(
+        "HTTP_METHODS",
+        ["GET", "POST", "PUT", "DELETE"],
+        ["1u32", "2u32", "3u32", "4u32"],
+        "u32",
+    )?
+    assert code.contains("pub const HTTP_METHODS_KEY: u64 = ")
+    assert code.contains("pub const HTTP_METHODS_DISPS: [(u32, u32); ")
+    assert code.contains("pub const HTTP_METHODS_KEYS: [str; 4] = [")
+    assert code.contains("pub const HTTP_METHODS_VALUES: [u32; 4] = [")
+    assert code.contains("pub fn HTTP_METHODS_get(k: str) -> Option<u32>")
+    assert code.contains("phf.siphash13_str(HTTP_METHODS_KEY, k)")
+    assert code.contains("\"GET\"") && code.contains("\"DELETE\"")
+
+    // String escaping: quotes, backslashes, dollar interpolation, newline, tab
+    let esc_code: str = emit_blood_const_table(
+        "ESCAPED",
+        ["a\"b\\c$$var\n\t"],
+        ["1u8"],
+        "u8",
+    )?
+    assert esc_code.contains("\"a\\\"b\\\\c$$$$var\\n\\t\"")
+
+    // Empty table codegen
+    let empty_ks: Vec<str> = Vec.new<str>()
+    let empty_vs: Vec<str> = Vec.new<str>()
+    let empty_code: str = emit_blood_const_table("EMPTY", empty_ks.view_of(), empty_vs.view_of(), "u32")?
+    assert empty_code.contains("pub const EMPTY_KEYS: [str; 0] = [")
+    assert empty_code.contains("Option<u32>.None")
+
+    // Set codegen
+    let set_code: str = emit_blood_const_set("KEYWORDS", ["fn", "let", "pub", "match"])?
+    assert set_code.contains("pub fn KEYWORDS_contains(k: str) -> bool")
+    assert set_code.contains("pub const KEYWORDS_KEYS: [str; 4] = [")
+
+    // Bytes table codegen
+    let raw: Vec<u8> = PhfBytesTable.encode_set(PhfSet.from_strs(["x", "y"])?)
+    let bytes_code: str = emit_blood_const_bytes_table("RAW_TBL", raw.view_of())
+    assert bytes_code.contains("pub const RAW_TBL: [u8; ")
+    assert bytes_code.contains("0x50u8, 0x48u8, 0x46u8, 0x31u8,")
+
+    // Error propagation on mismatch / duplicates
+    let r_mm: Result<str, PhfError> = try emit_blood_const_table("BAD", ["a", "b"], ["1u32"], "u32")
+    assert r_mm == .Err(.LengthMismatch { keys_len: 2u64, values_len: 1u64 })
+    let r_dup: Result<str, PhfError> = try emit_blood_const_set("BAD", ["a", "a"])
+    assert r_dup == .Err(.DuplicateKey { first_index: 0u64, second_index: 1u64 })
+
+    // Verify emitted KEY and every (d1, d2) match generate_strs exactly
+    let st_http: HashState = generate_strs(["GET", "POST", "PUT", "DELETE"])?
+    let expected_key_line: str = "pub const HTTP_METHODS_KEY: u64 = ${st_http.key}u64"
+    assert code.contains(expected_key_line)
+    for i in 0u64..st_http.disps.len() {
+        let pair: (u32, u32) = st_http.disps[i]
+        let disp_str: str = "(${pair.0}u32, ${pair.1}u32),"
+        assert code.contains(disp_str)
+    }
+}
+
+test "PhfMap.from_raw and PhfSet.from_raw reject inconsistent raw tables cleanly" {
+    let empty_disps: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
+    let r1: Result<PhfMap<u64>, PhfError> = try PhfMap.from_raw(
+        1u64,
+        move empty_disps,
+        [97u8],
+        [(0u32, 1u32)],
+        [10u64],
+    )
+    assert r1 is .Err(.CorruptTable { .. })
+
+    let r2: Result<PhfMap<u64>, PhfError> = try PhfMap.from_raw(
+        1u64,
+        [(0u32, 0u32)],
+        [97u8],
+        [(0u32, 5u32)],
+        [10u64],
+    )
+    assert r2 is .Err(.CorruptTable { .. })
+
+    let r3: Result<PhfSet, PhfError> = try PhfSet.from_raw(
+        1u64,
+        [(0u32, 0u32)],
+        [97u8],
+        [(2u32, 0u32)],
+    )
+    assert r3 is .Err(.CorruptTable { .. })
+}
+
+test "PhfBytesTable roundtrips empty and singleton u64/str maps plus long 96-byte shared-prefix keys" {
+    let empty_u64: Vec<u8> = PhfBytesTable.encode_u64_map(PhfMap.empty<u64>())
+    assert PhfBytesTable.validate(empty_u64.view_of())?.entry_count == 0u32
+    assert PhfBytesTable.lookup_u64_str(empty_u64.view_of(), "x") == .None
+    assert PhfBytesTable.decode_u64_map(empty_u64.view_of())?.is_empty()
+
+    let empty_str: Vec<u8> = PhfBytesTable.encode_str_map(PhfMap.empty<str>())
+    assert PhfBytesTable.validate(empty_str.view_of())?.entry_count == 0u32
+    assert PhfBytesTable.lookup_value_str(empty_str.view_of(), "x")? == .None
+    assert PhfBytesTable.decode_str_map(empty_str.view_of())?.is_empty()
+
+    let prefix: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let long_keys: Vec<str> = [
+        "${prefix}_0001",
+        "${prefix}_0002",
+        "${prefix}_0003",
+        "${prefix}_0004",
+    ]
+    let long_vals: Vec<str> = ["v1", "v2", "v3", "v4"]
+    let lm: PhfMap<str> = PhfMap.from_strs(long_keys.view_of(), move long_vals)?
+    let lbuf: Vec<u8> = PhfBytesTable.encode_str_map(lm)
+    assert PhfBytesTable.lookup_value_str(lbuf.view_of(), "${prefix}_0001")? == .Some("v1")
+    assert PhfBytesTable.lookup_value_str(lbuf.view_of(), "${prefix}_0004")? == .Some("v4")
+    assert PhfBytesTable.lookup_value_str(lbuf.view_of(), "${prefix}_0005")? == .None
+}
+
+test "PhfError.format covers every error variant cleanly" {
+    assert PhfError.DuplicateKey { first_index: 1u64, second_index: 4u64 }.format().contains("duplicate")
+    assert PhfError.GenerationFailed { attempts: 1024u64 }.format().contains("1024")
+    assert PhfError.LengthMismatch { keys_len: 3u64, values_len: 2u64 }.format().contains("mismatch")
+    assert PhfError.TooManyKeys { len: 5000000000u64 }.format().contains("u32")
+    assert PhfError.InvalidMagic.format().contains("PHF1")
+    assert PhfError.UnsupportedVersion { version: 7u8 }.format().contains("7")
+    assert PhfError.TruncatedInput { expected: 24u64, actual: 5u64 }.format().contains("truncated")
+    assert PhfError.CorruptTable { reason: "bad span" }.format().contains("bad span")
+    assert PhfError.InvalidUtf8.format().contains("UTF-8")
+}

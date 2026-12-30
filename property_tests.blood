@@ -1,0 +1,172 @@
+/// Property and fuzz tests using `std.Tape`: proves minimal perfect bijection `0..N`,
+/// 100% hit accuracy, 0 false positives, streaming SipHash parity, and trap-free binary codec handling.
+namespace phf
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+priv fn draw_ascii_key(mut t: std.Tape, max_len: u64) -> str {
+    let n: u64 = t.pick(max_len + 1u64)
+    let b: std.text.Builder = std.text.Builder.with_capacity(n)
+    for _ in 0u64..n {
+        // Printable ASCII letters/digits/symbols ('!'..'~', strictly < 128)
+        let ch: u8 = (33u64 + t.pick(90u64)).to_u8()
+        if ch < 128u8 {
+            b.push_byte(ch)
+        }
+    }
+    b.finish()
+}
+
+priv fn draw_u64(mut t: std.Tape) -> u64 {
+    let hi: u64 = t.pick(0x1_0000_0000u64)
+    let lo: u64 = t.pick(0x1_0000_0000u64)
+    (hi << 32u64) | lo
+}
+
+test "property: random distinct string sets achieve perfect bijection 0..N, 100% hits, 0 false positives" (
+    seed: u64,
+    mut t: std.Tape,
+) {
+    let count: u64 = t.pick(48u64)
+    let keys: Vec<str> = Vec.with_capacity<str>(count)
+    let vals: Vec<u64> = Vec.with_capacity<u64>(count)
+    let seen: Map<str, u64> = Map.new<str, u64>()
+    for _ in 0u64..count {
+        let k: str = draw_ascii_key(mut t, 20u64)
+        if !seen.contains(k) {
+            let v: u64 = draw_u64(mut t)
+            seen.insert(k.clone(), v)
+            keys.push(k)
+            vals.push(v)
+        }
+    }
+    let n: u64 = keys.len()
+    let chd_seed: u64 = seed ^ 0x9e37_79b9_7f4a_7c15u64
+
+    // 1. Verify raw CHD HashState bijection 0..N
+    let st: HashState = generate_strs_seeded(keys.view_of(), chd_seed)?
+    assert st.map.len() == n
+    let slot_used: Vec<bool> = Vec.filled<bool>(n, false)
+    for i in 0u64..n {
+        let h: Hashes = siphash13_str(st.key, keys[i])
+        let slot: u64 = get_index(h, st.disps.view_of(), n).to_u64()
+        assert slot < n
+        assert !slot_used[slot]
+        slot_used[slot] = true
+        assert st.map[slot].to_u64() == i
+    }
+
+    // 2. Build PhfMap, PhfSet, OrderedPhfMap, and PhfBytesTable
+    let m: PhfMap<u64> = PhfMap.from_strs_seeded(keys.view_of(), vals.clone(), chd_seed)?
+    let s: PhfSet = PhfSet.from_strs_seeded(keys.view_of(), chd_seed)?
+    let om: OrderedPhfMap<u64> = OrderedPhfMap.from_strs_seeded(keys.view_of(), vals.clone(), chd_seed)?
+    let bin: Vec<u8> = PhfBytesTable.encode_u64_map(m)
+    let hdr: TableHeader = PhfBytesTable.validate(bin.view_of())?
+    assert hdr.entry_count.to_u64() == n
+
+    // 3. 100% hits + exact order + zero-copy binary parity
+    for i in 0u64..n {
+        let k: str = keys[i]
+        let v: u64 = vals[i]
+        assert m.get_str_cloned(k) == .Some(v)
+        assert s.contains(k)
+        assert om.get_index(k) == .Some(i.to_u32())
+        assert om.get_str_cloned(k) == .Some(v)
+        assert PhfBytesTable.lookup_u64_str(bin.view_of(), k) == .Some(v)
+    }
+
+    // 4. 0 false positives on absent random keys
+    for _ in 0u64..32u64 {
+        let probe: str = draw_ascii_key(mut t, 20u64)
+        if !seen.contains(probe) {
+            assert m.get_str_cloned(probe) == .None
+            assert !s.contains(probe)
+            assert om.get_index(probe) == .None
+            assert PhfBytesTable.lookup_u64_str(bin.view_of(), probe) == .None
+        }
+    }
+}
+
+test "property: random distinct u64 sets achieve perfect bijection via generate_hash" (
+    seed: u64,
+    mut t: std.Tape,
+) {
+    let count: u64 = t.pick(64u64)
+    let keys: Vec<u64> = Vec.with_capacity<u64>(count)
+    let seen: Set<u64> = Set.new<u64>()
+    for _ in 0u64..count {
+        let x: u64 = draw_u64(mut t)
+        if seen.insert(x) {
+            keys.push(x)
+        }
+    }
+    let n: u64 = keys.len()
+    let st: HashState = generate_hash(keys.view_of(), seed)?
+    assert st.map.len() == n
+    let slot_used: Vec<bool> = Vec.filled<bool>(n, false)
+    for i in 0u64..n {
+        let h: Hashes = siphash13_for_u64(st.key, keys[i])
+        let slot: u64 = get_index(h, st.disps.view_of(), n).to_u64()
+        assert slot < n && !slot_used[slot]
+        slot_used[slot] = true
+        assert st.map[slot].to_u64() == i
+    }
+}
+
+test "property: streaming SipHasher13 matches one-shot siphash13_u64 and std.crypto.siphash13 under random splits" (
+    seed: u64,
+    mut t: std.Tape,
+) {
+    let k0: u64 = draw_u64(mut t) ^ seed
+    let k1: u64 = draw_u64(mut t)
+    for _ in 0u64..12u64 {
+        let data: Vec<u8> = draw_bytes(mut t, 80u64)
+        let slice: [u8] = data.view_of()
+        let oneshot: u64 = siphash13_u64(k0, k1, slice)
+        assert oneshot == std.crypto.siphash13(k0, k1, slice)
+
+        let h: SipHasher13 = SipHasher13.new_with_keys(k0, k1)
+        let pos: u64 = 0u64
+        while pos < slice.len {
+            let step: u64 = 1u64 + t.pick(12u64)
+            let end: u64 = if pos + step < slice.len { pos + step } else { slice.len }
+            h.write(slice[pos..end])
+            pos = end
+        }
+        assert h.finish() == oneshot
+    }
+}
+
+test "property: arbitrary bytes never trap on PhfBytesTable validation, lookups, or decoders" (
+    seed: u64,
+    mut t: std.Tape,
+) {
+    let _ = seed
+    for _ in 0u64..24u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 72u64)
+        // Half the time stamp valid PHF1 magic to exercise deep body checks
+        if raw.len() >= 4u64 && t.pick(2u64) == 1u64 {
+            raw[0] = PHF_MAGIC_0
+            raw[1] = PHF_MAGIC_1
+            raw[2] = PHF_MAGIC_2
+            raw[3] = PHF_MAGIC_3
+        }
+        let s: [u8] = raw.view_of()
+        let r_val: Result<TableHeader, PhfError> = try PhfBytesTable.validate(s)
+        let _ = PhfBytesTable.lookup(s, b"probe")
+        let _ = PhfBytesTable.lookup_u64(s, b"probe")
+        let _ = PhfBytesTable.lookup_value_bytes(s, b"probe")
+        let _ = PhfBytesTable.key_bytes_at(s, 0u32)
+        let _ = try PhfBytesTable.decode_set(s)
+        let _ = try PhfBytesTable.decode_u64_map(s)
+        let _ = try PhfBytesTable.decode_str_map(s)
+        assert r_val.is_ok() || r_val.is_err()
+    }
+}

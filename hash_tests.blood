@@ -1,0 +1,228 @@
+/// Comprehensive tests for SipHash-1-3 reference vectors, streaming parity, SWAR ASCII lowercasing,
+/// `split_hash`, `displace`, `get_index`, `PhfHash` trait impls, and zero-allocation budgets.
+namespace phf
+
+priv const SIP_REF_K0: u64 = 0x0706_0504_0302_0100u64
+priv const SIP_REF_K1: u64 = 0x0f0e_0d0c_0b0a_0908u64
+
+/// Official Aumasson & Bernstein SipHash-1-3 64-bit output vectors (little-endian `u64`) for lengths `0..64`.
+priv const SIP13_OFFICIAL_VECTORS: [u64; 64] = [
+    0xabac_0158_050f_c4dcu64, 0xc9f4_9bf3_7d57_ca93u64, 0x82cb_9b02_4dc7_d44du64, 0x8bf8_0ab8_e7dd_f7fbu64,
+    0xcf75_5760_88d3_8328u64, 0xdef9_d52f_4953_3b67u64, 0xc50d_2b50_c59f_22a7u64, 0xd392_7d98_9bb1_1140u64,
+    0x3690_9511_8d29_9a8eu64, 0x25a4_8eb3_6c06_3de4u64, 0x79de_85ee_92ff_097fu64, 0x70c1_18c1_f94d_c352u64,
+    0x78a3_84b1_57b4_d9a2u64, 0x306f_760c_1229_ffa7u64, 0x605a_a111_c0f9_5d34u64, 0xd320_d86d_2a51_9956u64,
+    0xcc4f_dd1a_7d90_8b66u64, 0x9cf2_6890_63db_d80cu64, 0x8ffc_389c_b473_e63eu64, 0xf21f_9de5_8d29_7d1cu64,
+    0xc0dc_2f46_a6cc_e040u64, 0xb992_abfe_2b45_f844u64, 0x7ffe_7b9b_a320_872eu64, 0x525a_0e7f_dae6_c123u64,
+    0xf464_aeb2_6734_9c8cu64, 0x45cd_5928_705b_0979u64, 0x3a3e_35e3_ca99_13a5u64, 0xa91d_c74e_4ade_3b35u64,
+    0xfb0b_ed02_ef6c_d00du64, 0x88d9_3cb4_4ab1_e1f4u64, 0x540f_11d6_43c5_e663u64, 0x2370_dd1f_8c21_d1bcu64,
+    0x8115_7b6c_16a7_b60du64, 0x4d54_b9e5_7a8f_f9bfu64, 0x759f_1278_1f2a_753eu64, 0xcea1_a3be_bf18_6b91u64,
+    0x2cf5_08d3_ada2_6206u64, 0xb610_1c2d_a3c3_3057u64, 0xb3f4_7496_ae3a_36a1u64, 0x626b_5754_7b10_8392u64,
+    0xc1d2_3632_99e4_1531u64, 0x667c_c192_3f1a_d944u64, 0x6570_4ffe_c813_8825u64, 0x24f2_80d1_c289_49a6u64,
+    0xc2ca_1ced_faf8_876bu64, 0xc216_4bfc_9f04_2196u64, 0xa16e_9c93_68b1_d623u64, 0x49fb_169c_8b51_14fdu64,
+    0x9f31_43f8_df07_4c46u64, 0xc6fd_af24_12cc_86b3u64, 0x7eaf_49d1_0a52_098fu64, 0x1cf3_1355_9d29_2f9au64,
+    0xc44a_30dd_a2f4_1f12u64, 0x36fa_e989_43a7_1ed0u64, 0x318f_b34c_73f0_bce6u64, 0xa27a_bf36_70a7_e980u64,
+    0xb4bc_c0db_243c_6d75u64, 0x23f8_d852_fdb7_1513u64, 0x8f03_5f4d_a67d_8a08u64, 0xd89c_d0e5_b7e8_f148u64,
+    0xf6f4_e6bc_f7a6_44eeu64, 0xaec5_9ad8_0f18_37f2u64, 0xc3b2_f615_4b66_94e0u64, 0x9d19_9062_b7bb_b3a8u64,
+]
+
+priv fn make_ramp(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        out.push((i & 0xffu64).to_u8())
+    }
+    out
+}
+
+test "siphash13_u64 and SipHasher13 match all 64 official Aumasson-Bernstein vectors" {
+    let full: Vec<u8> = make_ramp(64u64)
+    let all: [u8] = full.view_of()
+    for len in 0u64..64u64 {
+        let msg: [u8] = all[0u64..len]
+        let want: u64 = SIP13_OFFICIAL_VECTORS[len]
+        assert siphash13_u64(SIP_REF_K0, SIP_REF_K1, msg) == want
+        assert std.crypto.siphash13(SIP_REF_K0, SIP_REF_K1, msg) == want
+
+        // Streaming one-shot
+        let h1: SipHasher13 = SipHasher13.new_with_keys(SIP_REF_K0, SIP_REF_K1)
+        h1.write(msg)
+        assert h1.finish() == want
+
+        // Streaming byte-by-byte
+        let h2: SipHasher13 = SipHasher13.new_with_keys(SIP_REF_K0, SIP_REF_K1)
+        for j in 0u64..len {
+            h2.write_u8(msg[j])
+        }
+        assert h2.finish() == want
+
+        // Streaming in 3-byte chunks (exercises unaligned tail refills)
+        let h3: SipHasher13 = SipHasher13.new_with_keys(SIP_REF_K0, SIP_REF_K1)
+        let pos: u64 = 0u64
+        while pos < len {
+            let end: u64 = if pos + 3u64 < len { pos + 3u64 } else { len }
+            h3.write(msg[pos..end])
+            pos = end
+        }
+        assert h3.finish() == want
+    }
+}
+
+test "siphash13_u64 matches boundary lengths 64, 256, 257 and word fast path" {
+    let ramp64: Vec<u8> = make_ramp(64u64)
+    assert siphash13_u64(SIP_REF_K0, SIP_REF_K1, ramp64.view_of()) == 0xf179_97ec_4b4a_6065u64
+
+    let zeros256: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+    assert siphash13_u64(SIP_REF_K0, SIP_REF_K1, zeros256.view_of()) == 0x6a8a_e954_8794_5342u64
+
+    let ramp257: Vec<u8> = make_ramp(257u64)
+    assert siphash13_u64(SIP_REF_K0, SIP_REF_K1, ramp257.view_of()[0u64..256u64]) == 0x75b3_e64e_167d_e370u64
+    assert siphash13_u64(SIP_REF_K0, SIP_REF_K1, ramp257.view_of()) == 0x5d8f_fca6_213c_73b8u64
+
+    // Word fast path matches byte-slice vectors for 1..=8 bytes
+    let w: u64 = 0x0706_0504_0302_0100u64
+    assert siphash13_word_u64(SIP_REF_K0, SIP_REF_K1, w & 0xffu64, 1u64) == SIP13_OFFICIAL_VECTORS[1]
+    assert siphash13_word_u64(SIP_REF_K0, SIP_REF_K1, w & 0xffffu64, 2u64) == SIP13_OFFICIAL_VECTORS[2]
+    assert siphash13_word_u64(SIP_REF_K0, SIP_REF_K1, w & 0xffff_ffffu64, 4u64) == SIP13_OFFICIAL_VECTORS[4]
+    assert siphash13_word_u64(SIP_REF_K0, SIP_REF_K1, w, 8u64) == SIP13_OFFICIAL_VECTORS[8]
+}
+
+test "siphash13_128 produces distinct 128-bit halves sensitive to key and input" {
+    let (a1, a2) = siphash13_128(SIP_REF_K0, SIP_REF_K1, b"hello")
+    let (b1, b2) = siphash13_128(SIP_REF_K0, SIP_REF_K1, b"hellp")
+    let (c1, c2) = siphash13_128(SIP_REF_K0 + 1u64, SIP_REF_K1, b"hello")
+    assert a1 != a2
+    assert a1 != b1 && a2 != b2
+    assert a1 != c1 && a2 != c2
+    // Deterministic repeat
+    let (r1, r2) = siphash13_128(SIP_REF_K0, SIP_REF_K1, b"hello")
+    assert r1 == a1 && r2 == a2
+}
+
+test "split_hash, displace wrapping, and get_index semantics" {
+    let raw: u64 = (0x2a_1234u64 << 42u64) | (0x15_4321u64 << 21u64) | 0x0b_cdefu64
+    let h: Hashes = split_hash(raw)
+    assert h.g == 0x2a_1234u32
+    assert h.f1 == 0x15_4321u32
+    assert h.f2 == 0x0b_cdefu32
+
+    // Exact wrapping arithmetic on displace(f1, f2, d1, d2) = d2 + f1 * d1 + f2
+    assert displace(3u32, 5u32, 7u32, 11u32) == 37u32
+    assert displace(0xffff_ffffu32, 1u32, 1u32, 0u32) == 0u32
+    assert displace(0x8000_0000u32, 10u32, 2u32, 5u32) == 15u32
+
+    // get_index with empty table/disps is safe
+    let empty_disps: Vec<(u32, u32)> = Vec.new<(u32, u32)>()
+    assert get_index(h, empty_disps.view_of(), 0u64) == 0u32
+    assert get_index(h, empty_disps.view_of(), 10u64) == 0u32
+
+    let disps: [(u32, u32); 3] = [(1u32, 2u32), (3u32, 4u32), (5u32, 6u32)]
+    let expected_pair: (u32, u32) = disps[h.g.to_u64() % 3u64]
+    let expected_slot: u32 = (displace(h.f1, h.f2, expected_pair.0, expected_pair.1).to_u64() % 17u64).to_u32()
+    assert get_index(h, disps, 17u64) == expected_slot
+}
+
+test "SWAR ascii_lower_u64 and ascii_lower_byte are exact for all 256 byte values in all 8 lanes" {
+    for b_u64 in 0u64..256u64 {
+        let b: u8 = b_u64.to_u8()
+        let want: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        assert ascii_lower_byte(b) == want
+
+        // Place `b` in every lane of a u64 alongside tricky neighbors (0x7f, 0x80, 0xff, 0x41, 0x5a)
+        for lane in 0u64..8u64 {
+            let base: u64 = 0xff80_7f5b_5a41_4000u64
+            let clear_mask: u64 = ~(0xffu64 << (lane << 3u64))
+            let word: u64 = (base & clear_mask) | (b_u64 << (lane << 3u64))
+            let lowered: u64 = swar_ascii_lower_u64(word)
+            let got_lane: u8 = ((lowered >> (lane << 3u64)) & 0xffu64).to_u8()
+            assert got_lane == want
+            // Verify every other lane was also transformed accurately without cross-lane carry
+            for other in 0u64..8u64 {
+                if other != lane {
+                    let orig_b: u8 = ((word >> (other << 3u64)) & 0xffu64).to_u8()
+                    let got_b: u8 = ((lowered >> (other << 3u64)) & 0xffu64).to_u8()
+                    let exp_b: u8 = if orig_b >= 65u8 && orig_b <= 90u8 { orig_b + 32u8 } else { orig_b }
+                    assert got_b == exp_b
+                }
+            }
+        }
+    }
+}
+
+test "siphash13_ascii_lower matches lowercase bytes for all lengths 0..64 and UTF-8" {
+    let mixed: str = "Content-Type: Application/JSON; Charset=UTF-8 — Olá Mundo! [AZaz@09]"
+    let lower: str = "content-type: application/json; charset=utf-8 — olá mundo! [azaz@09]"
+    let mb: [u8] = mixed
+    let lb: [u8] = lower
+    assert mb.len == lb.len
+    assert eq_ignore_ascii_case_str(mixed, lower)
+    assert !eq_ignore_ascii_case_str(mixed, "content-type: application/xml")
+
+    for len in 0u64..=mb.len {
+        let h_ci: u64 = siphash13_ascii_lower_u64(DEFAULT_SEED, 0u64, mb[0u64..len])
+        let h_lo: u64 = siphash13_u64(DEFAULT_SEED, 0u64, lb[0u64..len])
+        assert h_ci == h_lo
+
+        let sh: SipHasher13 = SipHasher13.new(DEFAULT_SEED)
+        sh.write_ascii_lower(mb[0u64..len])
+        assert sh.finish() == h_lo
+    }
+}
+
+test "PhfHash consistency across str, [u8], Vec<u8>, Bytes, integers, and uncased wrappers" {
+    let key: u64 = 0x1234_5678_9abc_def0u64
+    let s: str = "hello-phf-world"
+    let sb: [u8] = s
+    let v: Vec<u8> = std.slice.to_vec(sb)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str(s)
+
+    let hs: Hashes = siphash13_str(key, s)
+    assert siphash13(key, sb) == hs
+    assert hash_key(s, key) == hs
+    assert hash_key(sb, key) == hs
+    assert hash_key(v, key) == hs
+    assert hash_key(buf, key) == hs
+
+    // Integer hashing matches little-endian byte representation
+    assert hash_key(0x0102_0304_0506_0708u64, key) == siphash13_for_u64(key, 0x0102_0304_0506_0708u64)
+    assert hash_key(0x1234_5678u32, key) == siphash13(key, [0x78u8, 0x56u8, 0x34u8, 0x12u8])
+    assert hash_key(0xabcdu16, key) == siphash13(key, [0xcdu8, 0xabu8])
+    assert hash_key(0x42u8, key) == siphash13(key, [0x42u8])
+    assert hash_key(-1i8, key) == siphash13(key, [0xffu8])
+    assert hash_key(-1i16, key) == siphash13(key, [0xffu8, 0xffu8])
+    assert hash_key(-1i32, key) == siphash13(key, [0xffu8, 0xffu8, 0xffu8, 0xffu8])
+    assert hash_key(-1i64, key) == siphash13_for_u64(key, 0xffff_ffff_ffff_ffffu64)
+    assert hash_key(true, key) == siphash13(key, [1u8])
+    assert hash_key(false, key) == siphash13(key, [0u8])
+
+    // Case-insensitive wrappers
+    let a1: AsciiCaseInsensitive = AsciiCaseInsensitive.new("X-Custom-Header")
+    let a2: AsciiCaseInsensitive = AsciiCaseInsensitive.new("x-custom-header")
+    assert a1 == a2
+    assert a1.as_str() == "X-Custom-Header"
+    assert hash_key(a1, key) == hash_key(a2, key)
+    assert hash_key(a1, key) == siphash13_ascii_lower_str(key, "X-CUSTOM-HEADER")
+
+    let u1: UncasedStr = UncasedStr.new("SELECT")
+    let u2: UncasedStr = UncasedStr.new("select")
+    assert u1 == u2
+    assert u1.len() == 6u64 && !u1.is_empty()
+    assert hash_key(u1, key) == hash_key(u2, key)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hash_hot_path(disps: [(u32, u32)]) -> u32 {
+    let h1: Hashes = siphash13_str(DEFAULT_SEED, "Content-Type")
+    let h2: Hashes = siphash13(DEFAULT_SEED, b"Authorization")
+    let h3: Hashes = siphash13_ascii_lower_str(DEFAULT_SEED, "X-REQUEST-ID")
+    let eq_ok: bool = eq_ignore_ascii_case_str("Content-Type", "content-type")
+    let i1: u32 = get_index(h1, disps, 16u64)
+    let i2: u32 = get_index(h2, disps, 16u64)
+    let i3: u32 = get_index(h3, disps, 16u64)
+    if eq_ok { i1 + i2 + i3 } else { 0u32 }
+}
+
+test "SipHash-1-3, ASCII CI hashing, displace, and get_index execute with zero heap allocations" {
+    let disps: [(u32, u32); 4] = [(0u32, 1u32), (2u32, 3u32), (4u32, 5u32), (6u32, 7u32)]
+    let sum: u32 = zero_alloc_hash_hot_path(disps)
+    assert sum <= 45u32
+}

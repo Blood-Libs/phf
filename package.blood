@@ -1,0 +1,9 @@
+/// Pure Blood minimal perfect hash function (PHF) generator (CHD), O(1) zero-allocation runtime
+/// containers, compact zero-copy binary table codec, and Blood `const` code generator.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, 100% freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "phf"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

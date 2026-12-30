@@ -1,0 +1,389 @@
+/// Tests for CHD generation (0..2500 keys, duplicates, determinism), `PhfMap`, `PhfSet`,
+/// `OrderedPhfMap`, `OrderedPhfSet`, `AsciiCaseInsensitiveMap`, `TypedPhfMap`, and
+/// `@budget(max_heap_allocs: 0)` verification across all O(1) runtime lookups.
+namespace phf
+
+/// Verify that `state` is a valid minimal perfect bijection over `0..keys.len` for string keys.
+priv fn assert_str_bijection(keys: [str], state: HashState) {
+    let n: u64 = keys.len
+    assert state.map.len() == n
+    if n == 0u64 {
+        assert state.disps.is_empty()
+        return
+    }
+    let seen: Vec<bool> = Vec.filled<bool>(n, false)
+    for i in 0u64..n {
+        let h: Hashes = siphash13_str(state.key, keys[i])
+        let slot: u64 = get_index(h, state.disps.view_of(), n).to_u64()
+        assert slot < n
+        assert !seen[slot]
+        seen[slot] = true
+        assert state.map[slot].to_u64() == i
+    }
+}
+
+/// Verify that `state` is a valid minimal perfect bijection over `0..keys.len` for `u64` keys.
+priv fn assert_u64_bijection(keys: [u64], state: HashState) {
+    let n: u64 = keys.len
+    assert state.map.len() == n
+    if n == 0u64 {
+        assert state.disps.is_empty()
+        return
+    }
+    let seen: Vec<bool> = Vec.filled<bool>(n, false)
+    for i in 0u64..n {
+        let h: Hashes = siphash13_for_u64(state.key, keys[i])
+        let slot: u64 = get_index(h, state.disps.view_of(), n).to_u64()
+        assert slot < n
+        assert !seen[slot]
+        seen[slot] = true
+        assert state.map[slot].to_u64() == i
+    }
+}
+
+test "CHD generate_hash covers 0, 1, 2, 3, 4, 7, 8, 16, 100, 1000, and 2500 keys" {
+    let sizes: [u64; 11] = [0u64, 1u64, 2u64, 3u64, 4u64, 7u64, 8u64, 16u64, 100u64, 1000u64, 2500u64]
+    for s_idx in 0u64..11u64 {
+        let len: u64 = sizes[s_idx]
+        let keys: Vec<u64> = Vec.with_capacity<u64>(len)
+        for i in 0u64..len {
+            keys.push(i * 2654435761u64 + 7u64)
+        }
+        let state: HashState = generate_hash(keys.view_of(), DEFAULT_SEED)?
+        assert_u64_bijection(keys.view_of(), state)
+    }
+}
+
+test "CHD generate_strs and generate_bytes cover 0, 1, 2, 5, 26, and 1000 keys deterministically" {
+    let empty_strs: Vec<str> = Vec.new<str>()
+    let st0: HashState = generate_strs(empty_strs.view_of())?
+    assert_str_bijection(empty_strs.view_of(), st0)
+
+    let one_str: [str; 1] = ["only"]
+    let st1: HashState = generate_strs(one_str)?
+    assert_str_bijection(one_str, st1)
+
+    let keys1k: Vec<str> = Vec.with_capacity<str>(1000u64)
+    for i in 0u64..1000u64 {
+        keys1k.push("key_item_$i")
+    }
+    let st_a: HashState = generate_strs(keys1k.view_of())?
+    let st_b: HashState = generate_strs(keys1k.view_of())?
+    let st_c: HashState = generate_strs_seeded(keys1k.view_of(), 99999u64)?
+    assert st_a == st_b
+    assert st_a.key != st_c.key
+    assert_str_bijection(keys1k.view_of(), st_a)
+    assert_str_bijection(keys1k.view_of(), st_c)
+
+    // Byte keys with embedded NUL bytes
+    let bkeys: Vec<Vec<u8>> = [
+        [0u8],
+        [0u8, 0u8],
+        [0u8, 1u8, 0u8],
+        [255u8, 0u8, 128u8],
+        [],
+    ]
+    let bst: HashState = generate_bytes(bkeys.view_of())?
+    assert bst.map.len() == 5u64
+    for i in 0u64..5u64 {
+        let h: Hashes = siphash13(bst.key, bkeys[i].view_of())
+        let slot: u64 = get_index(h, bst.disps.view_of(), 5u64).to_u64()
+        assert bst.map[slot].to_u64() == i
+    }
+}
+
+test "duplicate keys are rejected with PhfError.DuplicateKey across all generators" {
+    let dup_u64: [u64; 4] = [10u64, 20u64, 30u64, 20u64]
+    let r1: Result<HashState, PhfError> = try generate_hash(dup_u64, DEFAULT_SEED)
+    assert r1 == .Err(.DuplicateKey { first_index: 1u64, second_index: 3u64 })
+
+    let dup_strs: [str; 3] = ["alpha", "beta", "alpha"]
+    let r2: Result<HashState, PhfError> = try generate_strs(dup_strs)
+    assert r2 == .Err(.DuplicateKey { first_index: 0u64, second_index: 2u64 })
+
+    let dup_bytes: Vec<Vec<u8>> = [[1u8, 2u8], [3u8], [1u8, 2u8]]
+    let r3: Result<HashState, PhfError> = try generate_bytes(dup_bytes.view_of())
+    assert r3 == .Err(.DuplicateKey { first_index: 0u64, second_index: 2u64 })
+
+    let dup_ci: [str; 3] = ["Content-Type", "Accept", "content-type"]
+    let r4: Result<HashState, PhfError> = try generate_ascii_ci_strs(dup_ci)
+    assert r4 == .Err(.DuplicateKey { first_index: 0u64, second_index: 2u64 })
+
+    let dup_typed: Vec<i32> = [7i32, -5i32, 7i32]
+    let vals_typed: Vec<u64> = [1u64, 2u64, 3u64]
+    let r5: Result<TypedPhfMap<i32, u64>, PhfError> = try TypedPhfMap.from_parts(move dup_typed, move vals_typed)
+    assert r5.is_err()
+    if r5 is .Err(e) {
+        assert e == PhfError.DuplicateKey { first_index: 0u64, second_index: 2u64 }
+    }
+
+    // Length mismatch check
+    let bad_vals: Vec<u64> = [1u64]
+    let r6: Result<PhfMap<u64>, PhfError> = try PhfMap.from_strs(["a", "b"], move bad_vals)
+    assert r6.is_err()
+    if r6 is .Err(e) {
+        assert e == PhfError.LengthMismatch { keys_len: 2u64, values_len: 1u64 }
+    }
+}
+
+test "PhfMap empty, singleton, two entries, alphabet, and byte keys (rust-phf parity)" {
+    let empty: PhfMap<i64> = PhfMap.empty<i64>()
+    assert empty.is_empty()
+    assert empty.len() == 0u64
+    assert empty.get_str("missing").is_none()
+    assert !empty.contains_key("missing")
+    assert empty.keys()?.is_empty()
+    assert empty.values().is_empty()
+
+    let one: PhfMap<i64> = PhfMap.from_entries([("a", 0i64)])?
+    assert one.len() == 1u64 && !one.is_empty()
+    assert one.get_str_cloned("a") == .Some(0i64)
+    assert one.get_str_cloned("missing") == .None
+
+    let two: PhfMap<i64> = PhfMap.from_entries([("foo", 10i64), ("bar", 11i64)])?
+    assert two.len() == 2u64
+    assert two.get_str_cloned("foo") == .Some(10i64)
+    assert two.get_str_cloned("bar") == .Some(11i64)
+    assert two.get_str_cloned("asdf") == .None
+    assert two.contains_key("foo") && two.contains_key("bar") && !two.contains_key("baz")
+
+    // Visit via for_each and verify sum
+    let sum_vals: i64 = 0i64
+    let count_entries: u64 = 0u64
+    two.for_each { _k, v =>
+        sum_vals += v
+        count_entries += 1u64
+    }
+    assert sum_vals == 21i64 && count_entries == 2u64
+
+    // Full alphabet a..z
+    let alpha_keys: [str; 26] = [
+        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m",
+        "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+    ]
+    let alpha_vals: Vec<u64> = Vec.with_capacity<u64>(26u64)
+    for i in 0u64..26u64 {
+        alpha_vals.push(i)
+    }
+    let amap: PhfMap<u64> = PhfMap.from_strs(alpha_keys, move alpha_vals)?
+    assert amap.len() == 26u64
+    for i in 0u64..26u64 {
+        assert amap.get_str_cloned(alpha_keys[i]) == .Some(i)
+    }
+    assert amap.get_str_cloned("aa") == .None
+    assert amap.get_str_cloned("") == .None
+
+    // Byte-string keys with non-Copy `str` values
+    let bkeys: Vec<Vec<u8>> = [
+        std.slice.to_vec(b"camembert"),
+        std.slice.to_vec(b"brie"),
+        [0x00u8, 0xffu8, 0x10u8],
+    ]
+    let bvals: Vec<str> = ["delicious", "creamy", "binary"]
+    let bmap: PhfMap<str> = PhfMap.from_bytes(bkeys.view_of(), move bvals)?
+    assert bmap.get_bytes_cloned(b"camembert") == .Some("delicious")
+    assert bmap.get_bytes_cloned(b"brie") == .Some("creamy")
+    assert bmap.get_bytes_cloned([0x00u8, 0xffu8, 0x10u8]) == .Some("binary")
+    assert bmap.get_bytes_cloned(b"cheddar") == .None
+}
+
+test "PhfSet membership, interning, and set algebra (is_disjoint, is_subset, is_superset)" {
+    let empty: PhfSet = PhfSet.empty()
+    let s1: PhfSet = PhfSet.from_strs(["hello", "world"])?
+    let s2: PhfSet = PhfSet.from_strs(["hello", "world", "blood"])?
+    let s3: PhfSet = PhfSet.from_strs(["rust", "zig"])?
+
+    assert empty.is_empty() && !empty.contains("hello")
+    assert s1.len() == 2u64
+    assert s1.contains("hello") && s1.contains("world") && !s1.contains("foo")
+    assert s1.get_index("hello").is_some()
+    assert s1.get_index("missing").is_none()
+    if s1.get_key_bytes(b"hello") is .Some(interned) {
+        assert std.bytes.eq(interned, b"hello")
+    } else {
+        assert false
+    }
+
+    assert empty.is_subset(s1)
+    assert s1.is_superset(empty)
+    assert s1.is_subset(s2)
+    assert s2.is_superset(s1)
+    assert !s2.is_subset(s1)
+    assert !s1.is_disjoint(s2)
+    assert s1.is_disjoint(s3)
+    assert s3.is_disjoint(s1)
+    assert empty.is_disjoint(s1)
+
+    let visited: u64 = 0u64
+    s2.for_each { _k =>
+        visited += 1u64
+    }
+    assert visited == 3u64
+    assert s2.keys()?.len() == 3u64
+}
+
+test "OrderedPhfMap and OrderedPhfSet preserve exact declaration order" {
+    let om: OrderedPhfMap<i32> = OrderedPhfMap.from_entries([
+        ("foo", 10i32),
+        ("bar", 11i32),
+        ("baz", 12i32),
+        ("qux", 13i32),
+        ("alpha", 14i32),
+    ])?
+    assert om.len() == 5u64
+    assert om.get_index("foo") == .Some(0u32)
+    assert om.get_index("bar") == .Some(1u32)
+    assert om.get_index("baz") == .Some(2u32)
+    assert om.get_index("qux") == .Some(3u32)
+    assert om.get_index("alpha") == .Some(4u32)
+    assert om.get_index("xyz") == .None
+
+    assert om.get_str_cloned("foo") == .Some(10i32)
+    assert om.get_str_cloned("alpha") == .Some(14i32)
+    assert om.get_str_cloned("missing") == .None
+
+    assert om.index(0u64)? == .Some(("foo", 10i32))
+    assert om.index(2u64)? == .Some(("baz", 12i32))
+    assert om.index(4u64)? == .Some(("alpha", 14i32))
+    assert om.index(5u64)? == .None
+
+    let ks: Vec<str> = om.keys()?
+    assert ks.len() == 5u64
+    assert ks[0] == "foo" && ks[1] == "bar" && ks[2] == "baz" && ks[3] == "qux" && ks[4] == "alpha"
+
+    let vs: Vec<i32> = om.values()
+    assert vs[0] == 10i32 && vs[1] == 11i32 && vs[2] == 12i32 && vs[3] == 13i32 && vs[4] == 14i32
+
+    let os: OrderedPhfSet = OrderedPhfSet.from_strs(["b", "a", "c", "z", "m"])?
+    assert os.len() == 5u64
+    assert os.get_index("b") == .Some(0u32)
+    assert os.get_index("a") == .Some(1u32)
+    assert os.get_index("c") == .Some(2u32)
+    assert os.get_index("z") == .Some(3u32)
+    assert os.get_index("m") == .Some(4u32)
+    assert os.index(0u64)? == .Some("b")
+    assert os.index(3u64)? == .Some("z")
+    assert os.index(5u64)? == .None
+
+    let sub: OrderedPhfSet = OrderedPhfSet.from_strs(["z", "b"])?
+    let disj: OrderedPhfSet = OrderedPhfSet.from_strs(["x", "y"])?
+    assert sub.is_subset(os)
+    assert os.is_superset(sub)
+    assert !os.is_subset(sub)
+    assert os.is_disjoint(disj)
+    assert !os.is_disjoint(sub)
+}
+
+test "AsciiCaseInsensitiveMap handles HTTP headers, SQL keywords, and HTML tags" {
+    let headers: AsciiCaseInsensitiveMap<u32> = AsciiCaseInsensitiveMap.from_entries([
+        ("Content-Type", 1u32),
+        ("Authorization", 2u32),
+        ("X-Forwarded-For", 3u32),
+        ("Accept-Encoding", 4u32),
+        ("Cache-Control", 5u32),
+        ("User-Agent", 6u32),
+        ("Transfer-Encoding", 7u32),
+        ("Content-Length", 8u32),
+    ])?
+    assert headers.len() == 8u64
+    assert headers.get_str_cloned("content-type") == .Some(1u32)
+    assert headers.get_str_cloned("CONTENT-TYPE") == .Some(1u32)
+    assert headers.get_str_cloned("CoNtEnT-tYpE") == .Some(1u32)
+    assert headers.get_str_cloned("authorization") == .Some(2u32)
+    assert headers.get_str_cloned("x-forwarded-for") == .Some(3u32)
+    assert headers.get_str_cloned("TRANSFER-ENCODING") == .Some(7u32)
+    assert headers.get_str_cloned("X-Unknown") == .None
+    assert headers.contains_key("user-agent") && !headers.contains_key("host")
+
+    // Case-colliding insert fails with DuplicateKey
+    let dup: Result<AsciiCaseInsensitiveMap<u32>, PhfError> = try AsciiCaseInsensitiveMap.from_entries([
+        ("SELECT", 1u32),
+        ("select", 2u32),
+    ])
+    assert dup.is_err()
+}
+
+test "TypedPhfMap supports integer (u8..u64, i8..i64), bool, and UncasedStr keys" {
+    let m_u8: TypedPhfMap<u8, u64> = TypedPhfMap.from_parts([0u8, 1u8, 255u8], [10u64, 20u64, 30u64])?
+    assert m_u8.get_cloned(0u8) == .Some(10u64)
+    assert m_u8.get_cloned(255u8) == .Some(30u64)
+    assert m_u8.get_cloned(2u8) == .None
+
+    let m_i8: TypedPhfMap<i8, u64> = TypedPhfMap.from_parts([0i8, 1i8, 127i8, -128i8], [0u64, 1u64, 2u64, 3u64])?
+    assert m_i8.get_cloned(-128i8) == .Some(3u64)
+    assert m_i8.get_cloned(127i8) == .Some(2u64)
+    assert m_i8.get_cloned(-1i8) == .None
+
+    let m_i64: TypedPhfMap<i64, u64> = TypedPhfMap.from_parts(
+        [0i64, 1i64, std.i64.MAX, std.i64.MIN],
+        [100u64, 200u64, 300u64, 400u64],
+    )?
+    assert m_i64.get_cloned(std.i64.MIN) == .Some(400u64)
+    assert m_i64.get_cloned(std.i64.MAX) == .Some(300u64)
+    assert m_i64.get_cloned(-42i64) == .None
+
+    let m_bool: TypedPhfMap<bool, str> = TypedPhfMap.from_parts([false, true], ["no", "yes"])?
+    assert m_bool.get_cloned(false) == .Some("no")
+    assert m_bool.get_cloned(true) == .Some("yes")
+
+    let m_unc: TypedPhfMap<UncasedStr, u32> = TypedPhfMap.from_parts(
+        [UncasedStr.new("FOO"), UncasedStr.new("Bar")],
+        [10u32, 11u32],
+    )?
+    assert m_unc.get_cloned(UncasedStr.new("foo")) == .Some(10u32)
+    assert m_unc.get_cloned(UncasedStr.new("BAR")) == .Some(11u32)
+    assert m_unc.get_cloned(UncasedStr.new("baz")) == .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_runtime_lookups(
+    m: PhfMap<u64>,
+    s: PhfSet,
+    s_other: PhfSet,
+    om: OrderedPhfMap<u64>,
+    os: OrderedPhfSet,
+    ci: AsciiCaseInsensitiveMap<u64>,
+    tm: TypedPhfMap<u64, u64>,
+) -> bool {
+    let ok1: bool = match m.get_str("beta") {
+        .Some(v) => v == 20u64,
+        .None => false,
+    }
+    let ok2: bool = match m.get_bytes(b"gamma") {
+        .Some(v) => v == 30u64,
+        .None => false,
+    }
+    let ok3: bool = m.get_str("missing").is_none() && m.contains_key("alpha") && !m.contains_key("nope")
+    let ok4: bool = s.contains("alpha") && s.contains_bytes(b"beta") && !s.contains("zzz")
+    let ok5: bool = s_other.is_subset(s) && !s.is_disjoint(s_other)
+    let ok6: bool = om.get_index("gamma") == .Some(2u32) && om.get_index("nope") == .None
+    let ok7: bool = match om.get_str("alpha") {
+        .Some(v) => v == 10u64,
+        .None => false,
+    }
+    let ok8: bool = os.contains("beta") && os.get_index("beta") == .Some(1u32)
+    let ok9: bool = match ci.get_str("CONTENT-TYPE") {
+        .Some(v) => v == 100u64,
+        .None => false,
+    }
+    let ok10: bool = ci.contains_key("accept-encoding") && !ci.contains_key("x-none")
+    let ok11: bool = match tm.get(42u64) {
+        .Some(v) => v == 999u64,
+        .None => false,
+    }
+    ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11
+}
+
+test "all O(1) runtime lookups execute with @budget(max_heap_allocs: 0)" {
+    let m: PhfMap<u64> = PhfMap.from_entries([("alpha", 10u64), ("beta", 20u64), ("gamma", 30u64)])?
+    let s: PhfSet = PhfSet.from_strs(["alpha", "beta", "gamma"])?
+    let s_other: PhfSet = PhfSet.from_strs(["beta", "alpha"])?
+    let om: OrderedPhfMap<u64> = OrderedPhfMap.from_entries([("alpha", 10u64), ("beta", 20u64), ("gamma", 30u64)])?
+    let os: OrderedPhfSet = OrderedPhfSet.from_strs(["alpha", "beta", "gamma"])?
+    let ci: AsciiCaseInsensitiveMap<u64> = AsciiCaseInsensitiveMap.from_entries([
+        ("Content-Type", 100u64),
+        ("Accept-Encoding", 200u64),
+    ])?
+    let tm: TypedPhfMap<u64, u64> = TypedPhfMap.from_parts([7u64, 42u64, 1337u64], [1u64, 999u64, 3u64])?
+    assert zero_alloc_runtime_lookups(m, s, s_other, om, os, ci, tm)
+}

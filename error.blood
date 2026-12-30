@@ -1,0 +1,49 @@
+/// Error types for minimal perfect hash generation, container construction, and binary table decoding.
+namespace phf
+
+/// Structured error returned by PHF generators, constructors, and the `PhfBytesTable` codec.
+@derive(Eq, Show)
+pub enum PhfError {
+    /// Two input keys are equal (at `first_index` and `second_index`).
+    DuplicateKey { first_index: u64, second_index: u64 },
+    /// The CHD generator exhausted its retry budget without finding a collision-free seed.
+    GenerationFailed { attempts: u64 },
+    /// Parallel key and value slices had different lengths.
+    LengthMismatch { keys_len: u64, values_len: u64 },
+    /// Input key count exceeds the 32-bit slot limit (`u32::MAX`).
+    TooManyKeys { len: u64 },
+    /// Binary table does not start with the `"PHF1"` magic bytes.
+    InvalidMagic,
+    /// Binary table format version is not supported.
+    UnsupportedVersion { version: u8 },
+    /// Binary table ended before its header or body sections were complete.
+    TruncatedInput { expected: u64, actual: u64 },
+    /// Binary table header, offsets, or raw invariants are inconsistent or out of bounds.
+    CorruptTable { reason: str },
+    /// Stored bytes were not valid UTF-8 when decoding a string key or value.
+    InvalidUtf8,
+}
+
+/// Format a human-readable diagnostic message for `e`.
+pub fn PhfError.format(e: PhfError) -> str {
+    match e {
+        .DuplicateKey { first_index, second_index } =>
+            "phf: duplicate key at indices $first_index and $second_index",
+        .GenerationFailed { attempts } =>
+            "phf: CHD generator failed to find a perfect hash after $attempts attempts",
+        .LengthMismatch { keys_len, values_len } =>
+            "phf: key/value length mismatch (keys=$keys_len, values=$values_len)",
+        .TooManyKeys { len } =>
+            "phf: key count $len exceeds u32 slot capacity",
+        .InvalidMagic =>
+            "phf: invalid binary table magic (expected PHF1)",
+        .UnsupportedVersion { version } =>
+            "phf: unsupported binary table version $version",
+        .TruncatedInput { expected, actual } =>
+            "phf: truncated binary table (expected at least $expected bytes, got $actual)",
+        .CorruptTable { reason } =>
+            "phf: corrupt table ($reason)",
+        .InvalidUtf8 =>
+            "phf: invalid UTF-8 sequence in string table",
+    }
+}
