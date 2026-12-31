@@ -387,3 +387,20 @@ test "all O(1) runtime lookups execute with @budget(max_heap_allocs: 0)" {
     let tm: TypedPhfMap<u64, u64> = TypedPhfMap.from_parts([7u64, 42u64, 1337u64], [1u64, 999u64, 3u64])?
     assert zero_alloc_runtime_lookups(m, s, s_other, om, os, ci, tm)
 }
+
+test "PhfMap large 2500-key build exercises heap CHD and heap in-place value permutation" {
+    let n: u64 = 2500u64
+    let keys: Vec<str> = Vec.with_capacity<str>(n)
+    let vals: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        keys.push("route_v2_item_$i")
+        vals.push(i * 17u64 + 3u64)
+    }
+    let m: PhfMap<u64> = PhfMap.from_strs(keys.view_of(), move vals)?
+    assert m.len() == n
+    for i in 0u64..n {
+        assert m.get_str_cloned(keys[i]) == .Some(i * 17u64 + 3u64)
+    }
+    assert m.get_str_cloned("route_v2_item_99999") == .None
+    assert m.get_str_cloned("") == .None
+}

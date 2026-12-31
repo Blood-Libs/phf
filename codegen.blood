@@ -97,9 +97,11 @@ pub fn emit_blood_const_table_seeded(
     b.push_str("] = [\n")
     for i in 0u64..n {
         let orig: u64 = state.map[i].to_u64()
-        b.push_str("    ")
-        push_blood_string_literal(mut b, keys[orig])
-        b.push_str(",\n")
+        if orig < keys.len {
+            b.push_str("    ")
+            push_blood_string_literal(mut b, keys[orig])
+            b.push_str(",\n")
+        }
     }
     b.push_str("]\n")
 
@@ -112,9 +114,11 @@ pub fn emit_blood_const_table_seeded(
     b.push_str("] = [\n")
     for i in 0u64..n {
         let orig: u64 = state.map[i].to_u64()
-        b.push_str("    ")
-        b.push_str(value_exprs[orig])
-        b.push_str(",\n")
+        if orig < value_exprs.len {
+            b.push_str("    ")
+            b.push_str(value_exprs[orig])
+            b.push_str(",\n")
+        }
     }
     b.push_str("]\n")
 
@@ -201,9 +205,11 @@ pub fn emit_blood_const_set_seeded(name: str, keys: [str], seed: u64) -> str fai
     b.push_str("] = [\n")
     for i in 0u64..n {
         let orig: u64 = state.map[i].to_u64()
-        b.push_str("    ")
-        push_blood_string_literal(mut b, keys[orig])
-        b.push_str(",\n")
+        if orig < keys.len {
+            b.push_str("    ")
+            push_blood_string_literal(mut b, keys[orig])
+            b.push_str(",\n")
+        }
     }
     b.push_str("]\n")
 

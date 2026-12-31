@@ -226,3 +226,39 @@ test "SipHash-1-3, ASCII CI hashing, displace, and get_index execute with zero h
     let sum: u32 = zero_alloc_hash_hot_path(disps)
     assert sum <= 45u32
 }
+
+test "Lemire fast_rem_u32 matches hardware modulo across boundary divisors and dividends" {
+    let divisors: [u64; 12] = [
+        1u64, 2u64, 3u64, 5u64, 7u64, 16u64, 17u64, 1200u64,
+        2500u64, 65535u64, 0x7fff_ffffu64, 0xffff_ffffu64,
+    ]
+    let dividends: [u32; 10] = [
+        0u32, 1u32, 2u32, 1199u32, 1200u32, 65535u32,
+        0x7fff_ffffu32, 0x8000_0000u32, 0xffff_fffeu32, 0xffff_ffffu32,
+    ]
+    for di in 0u64..12u64 {
+        let d: u64 = divisors[di]
+        let r: u64 = barrett_recip_u32(d)
+        for xi in 0u64..10u64 {
+            let x: u32 = dividends[xi]
+            assert fast_rem_u32(x, d, r) == x.to_u64() % d
+        }
+    }
+
+    // Verify fast_eq_at across all lengths 0..40 including single-byte tail/head/mid mismatches
+    let hay: Vec<u8> = make_ramp(48u64)
+    let hs: [u8] = hay.view_of()
+    for len in 0u64..41u64 {
+        let sub: [u8] = hs[3u64..(3u64 + len)]
+        assert fast_eq_at(hs, 3u64, sub)
+        if len > 0u64 {
+            let mut_first: Vec<u8> = std.slice.to_vec(sub)
+            mut_first[0u64] = mut_first[0u64] ^ 0x01u8
+            assert !fast_eq_at(hs, 3u64, mut_first.view_of())
+
+            let mut_last: Vec<u8> = std.slice.to_vec(sub)
+            mut_last[len - 1u64] = mut_last[len - 1u64] ^ 0x80u8
+            assert !fast_eq_at(hs, 3u64, mut_last.view_of())
+        }
+    }
+}

@@ -478,35 +478,62 @@ priv fn fast_header_check(buf: [u8]) -> Option<TableHeader> {
 }
 
 /// Core zero-copy, zero-allocation slot lookup over an already checked `TableHeader`.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn lookup_with_header(buf: [u8], hdr: TableHeader, key: [u8]) -> Option<u32> {
     let n: u64 = hdr.entry_count.to_u64()
     let d: u64 = hdr.disps_count.to_u64()
-    let ascii_ci: bool = (hdr.flags & PHF_FLAG_ASCII_CI) != 0u8
-    let h: Hashes = if ascii_ci {
-        siphash13_ascii_lower(hdr.key, key)
-    } else {
-        siphash13(hdr.key, key)
+    if n == 0u64 || d == 0u64 {
+        return Option<u32>.None
     }
-    let d_idx: u64 = h.g.to_u64() % d
-    let d_off: u64 = hdr.disps_offset + d_idx * 8u64
+    let ascii_ci: bool = (hdr.flags & PHF_FLAG_ASCII_CI) != 0u8
+    let raw: u64 = if ascii_ci {
+        siphash13_ascii_lower_u64(hdr.key, 0u64, key)
+    } else {
+        siphash13_u64_k0(hdr.key, key)
+    }
+    let g: u64 = raw >> 42u64
+    let d_idx: u64 = if (d & (d - 1u64)) == 0u64 {
+        g & (d - 1u64)
+    } else {
+        g % d
+    }
+    let d_off: u64 = hdr.disps_offset + (d_idx << 3u64)
+    if d_off + 8u64 > buf.len {
+        return Option<u32>.None
+    }
     let d1: u32 = std.bytes.load_u32_le(buf, d_off)
     let d2: u32 = std.bytes.load_u32_le(buf, d_off + 4u64)
-    let slot_u64: u64 = displace(h.f1, h.f2, d1, d2).to_u64() % n
+    let f1: u32 = ((raw >> 21u64) & SPLIT_MASK_21).to_u32()
+    let f2: u32 = (raw & SPLIT_MASK_21).to_u32()
+    let disp: u64 = (d2 + f1 * d1 + f2).to_u64()
+    let slot_u64: u64 = if (n & (n - 1u64)) == 0u64 {
+        disp & (n - 1u64)
+    } else {
+        disp % n
+    }
 
-    let k_start: u64 = std.bytes.load_u32_le(buf, hdr.key_offsets_offset + slot_u64 * 4u64).to_u64()
-    let k_end: u64 = std.bytes.load_u32_le(buf, hdr.key_offsets_offset + (slot_u64 + 1u64) * 4u64).to_u64()
+    let ko_off: u64 = hdr.key_offsets_offset + (slot_u64 << 2u64)
+    if ko_off + 8u64 > buf.len {
+        return Option<u32>.None
+    }
+    let k_start: u64 = std.bytes.load_u32_le(buf, ko_off).to_u64()
+    let k_end: u64 = std.bytes.load_u32_le(buf, ko_off + 4u64).to_u64()
     if k_start > k_end || k_end > hdr.key_payload_len {
         return Option<u32>.None
     }
-    if (k_end - k_start) != key.len {
+    let klen: u64 = k_end - k_start
+    if klen != key.len {
         return Option<u32>.None
     }
-    let stored: [u8] = buf[(hdr.key_payload_offset + k_start)..(hdr.key_payload_offset + k_end)]
+    let kp_start: u64 = hdr.key_payload_offset + k_start
+    if kp_start > buf.len || klen > buf.len - kp_start {
+        return Option<u32>.None
+    }
     let matched: bool = if ascii_ci {
-        eq_ignore_ascii_case_bytes(stored, key)
+        eq_ignore_ascii_case_bytes(buf[kp_start..(kp_start + klen)], key)
     } else {
-        std.bytes.eq(stored, key)
+        fast_eq_at(buf, kp_start, key)
     }
     if matched {
         Option<u32>.Some(slot_u64.to_u32())

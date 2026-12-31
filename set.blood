@@ -175,14 +175,16 @@ pub fn PhfSet.iter(s: PhfSet) -> std.Range {
 
 /// Visit every key byte slice in slot order without allocating.
 pub fn PhfSet.for_each(s: PhfSet, f: |[u8]| -> ()) {
-    let n: u64 = s.len()
     let kd: [u8] = s.key_data_view()
     let spans: [(u32, u32)] = s.key_spans_view()
+    let n: u64 = spans.len
     for i in 0u64..n {
         let sp: (u32, u32) = spans[i]
         let off: u64 = sp.0.to_u64()
         let klen: u64 = sp.1.to_u64()
-        f(kd[off..(off + klen)])
+        if off <= kd.len && klen <= kd.len - off {
+            f(kd[off..(off + klen)])
+        }
     }
 }
 

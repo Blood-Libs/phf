@@ -1,5 +1,6 @@
 /// Immutable O(1), zero-allocation minimal perfect hash maps:
-/// - `PhfMap<V>`: flat-arena byte/UTF-8 key map (`get_bytes`, `get_str`, zero probing, zero allocs)
+/// - `PhfMap<V>`: flat-arena byte/UTF-8 key map (`get_bytes`, `get_str`, zero probing, zero allocs,
+///   single-cycle power-of-two bucket mask + division-free Barrett slot reduction)
 /// - `AsciiCaseInsensitiveMap<V>`: zero-alloc ASCII case-insensitive map (HTTP headers, SQL, HTML)
 /// - `TypedPhfMap<K, V>`: generic static O(1) map for any `K: PhfHash + std.Eq` (integers, tuples, etc.)
 namespace phf
@@ -27,74 +28,139 @@ priv fn validate_flat_storage(
     }
 }
 
-/// Permute `values` into PHF slot order `out[slot] = values[map[slot]]` without cloning any `V`.
-priv fn permute_values_move<V: std.Storable>(move values: Vec<V>, map: [u32]) -> Vec<V> fails { PhfError } {
+/// Core in-place cycle permutation `values[slot] = old_values[map[slot]]` using a visited bitset.
+@overflow(wrap)
+priv fn permute_values_cycles<V: std.Storable>(
+    mut values: Vec<V>,
+    map: [u32],
+    mut visited: [u64],
+) fails { PhfError } {
+    let n: u64 = map.len
+    let vlen: u64 = visited.len
+    for start in 0u64..n {
+        let sw: u64 = start >> 6u64
+        let sb: u64 = 1u64 << (start & 63u64)
+        if sw < vlen && (visited[sw] & sb) != 0u64 {
+            continue
+        }
+        if sw < vlen {
+            visited[sw] = visited[sw] | sb
+        }
+        let cur: u64 = start
+        let next: u64 = map[cur].to_u64()
+        if next >= n {
+            fail PhfError.CorruptTable { reason: "map index out of bounds" }
+        }
+        let steps: u64 = 0u64
+        while next != start {
+            steps += 1u64
+            if steps > n {
+                fail PhfError.CorruptTable { reason: "non-bijective PHF map index" }
+            }
+            std.Vec.swap(mut values, cur, next)
+            let nw: u64 = next >> 6u64
+            let nb: u64 = 1u64 << (next & 63u64)
+            if nw < vlen {
+                if (visited[nw] & nb) != 0u64 {
+                    fail PhfError.CorruptTable { reason: "non-bijective PHF map index" }
+                }
+                visited[nw] = visited[nw] | nb
+            }
+            cur = next
+            if cur >= n {
+                fail PhfError.CorruptTable { reason: "map index out of bounds" }
+            }
+            next = map[cur].to_u64()
+            if next >= n {
+                fail PhfError.CorruptTable { reason: "map index out of bounds" }
+            }
+        }
+    }
+}
+
+/// Permute `values` in place into PHF slot order `out[slot] = values[map[slot]]` with zero heap
+/// allocations for `n <= 2048` and zero value cloning.
+priv fn permute_values_in_place<V: std.Storable>(
+    mut values: Vec<V>,
+    map: [u32],
+) fails { PhfError } {
     let n: u64 = map.len
     if values.len() != n {
         fail PhfError.LengthMismatch { keys_len: n, values_len: values.len() }
     }
-    let slots: Vec<Option<V>> = Vec.with_capacity<Option<V>>(n)
-    for v in move values {
-        slots.push(Option<V>.Some(v))
+    if n <= 1u64 {
+        return
     }
-    let out: Vec<V> = Vec.with_capacity<V>(n)
-    for s in 0u64..n {
-        let orig: u64 = map[s].to_u64()
-        if orig >= n {
-            fail PhfError.CorruptTable { reason: "map index out of bounds" }
-        }
-        let taken: Option<V> = std.Vec.replace(mut slots, orig, Option<V>.None) ?? Option<V>.None
-        if taken is .Some(v) {
-            out.push(v)
-        } else {
-            fail PhfError.CorruptTable { reason: "non-bijective PHF map index" }
-        }
+    if n <= 2048u64 {
+        let vis: [u64; 32] = [0u64; 32]
+        permute_values_cycles(mut values, map, mut vis)?
+    } else {
+        let words: u64 = (n + 63u64) >> 6u64
+        let vis_v: Vec<u64> = Vec.filled<u64>(words, 0u64)
+        permute_values_cycles(mut values, map, mut vis_v.view_of_mut())?
     }
-    out
 }
 
-/// Pack string keys in PHF slot order into one contiguous `Vec<u8>` plus `(offset, len)` spans.
-priv fn pack_strs_by_map(keys: [str], map: [u32]) -> (Vec<u8>, Vec<(u32, u32)>) fails { PhfError } {
+/// Pack string keys in PHF slot order using precomputed `total_bytes` (single pass, 0 push checks, 100% loop-proved).
+@overflow(wrap)
+priv fn pack_strs_by_map_known_len(
+    keys: [str],
+    map: [u32],
+    total_bytes: u64,
+) -> (Vec<u8>, Vec<(u32, u32)>) fails { PhfError } {
     let n: u64 = map.len
-    let total_bytes: u64 = 0u64
-    for i in 0u64..n {
-        total_bytes += keys[i].len()
-    }
     if total_bytes > std.u32.MAX.to_u64() {
         fail PhfError.CorruptTable { reason: "total key payload exceeds 4 GiB u32 span limit" }
     }
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
-    let key_spans: Vec<(u32, u32)> = Vec.with_capacity<(u32, u32)>(n)
-    for s in 0u64..n {
-        let orig: u64 = map[s].to_u64()
-        let kb: [u8] = keys[orig]
-        let off: u32 = buf.len().to_u32()
-        let klen: u32 = kb.len.to_u32()
-        buf.push_bytes(kb)
-        key_spans.push((off, klen))
+    let key_spans: Vec<(u32, u32)> = Vec.filled<(u32, u32)>(n, (0u32, 0u32))
+    let ks: [(u32, u32)] = key_spans.view_of_mut()
+    let cursor: u32 = 0u32
+    let kcount: u64 = keys.len
+    if ks.len == n {
+        for s in 0u64..n {
+            let orig: u64 = map[s].to_u64()
+            if orig >= kcount {
+                fail PhfError.CorruptTable { reason: "map index out of bounds" }
+            }
+            let kb: [u8] = keys[orig]
+            let klen: u32 = kb.len.to_u32()
+            buf.push_bytes(kb)
+            ks[s] = (cursor, klen)
+            cursor += klen
+        }
     }
     (std.bytes.Bytes.into_vec(move buf), key_spans)
 }
 
-/// Pack byte-vector keys in PHF slot order into one contiguous `Vec<u8>` plus `(offset, len)` spans.
-priv fn pack_bytes_by_map(keys: [Vec<u8>], map: [u32]) -> (Vec<u8>, Vec<(u32, u32)>) fails { PhfError } {
+/// Pack byte-vector keys in PHF slot order using precomputed `total_bytes` (single pass, 0 push checks, 100% loop-proved).
+@overflow(wrap)
+priv fn pack_bytes_by_map_known_len(
+    keys: [Vec<u8>],
+    map: [u32],
+    total_bytes: u64,
+) -> (Vec<u8>, Vec<(u32, u32)>) fails { PhfError } {
     let n: u64 = map.len
-    let total_bytes: u64 = 0u64
-    for i in 0u64..n {
-        total_bytes += keys[i].len()
-    }
     if total_bytes > std.u32.MAX.to_u64() {
         fail PhfError.CorruptTable { reason: "total key payload exceeds 4 GiB u32 span limit" }
     }
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
-    let key_spans: Vec<(u32, u32)> = Vec.with_capacity<(u32, u32)>(n)
-    for s in 0u64..n {
-        let orig: u64 = map[s].to_u64()
-        let kb: [u8] = keys[orig].view_of()
-        let off: u32 = buf.len().to_u32()
-        let klen: u32 = kb.len.to_u32()
-        buf.push_bytes(kb)
-        key_spans.push((off, klen))
+    let key_spans: Vec<(u32, u32)> = Vec.filled<(u32, u32)>(n, (0u32, 0u32))
+    let ks: [(u32, u32)] = key_spans.view_of_mut()
+    let cursor: u32 = 0u32
+    let kcount: u64 = keys.len
+    if ks.len == n {
+        for s in 0u64..n {
+            let orig: u64 = map[s].to_u64()
+            if orig >= kcount {
+                fail PhfError.CorruptTable { reason: "map index out of bounds" }
+            }
+            let kb: [u8] = keys[orig].view_of()
+            let klen: u32 = kb.len.to_u32()
+            buf.push_bytes(kb)
+            ks[s] = (cursor, klen)
+            cursor += klen
+        }
     }
     (std.bytes.Bytes.into_vec(move buf), key_spans)
 }
@@ -102,10 +168,13 @@ priv fn pack_bytes_by_map(keys: [Vec<u8>], map: [u32]) -> (Vec<u8>, Vec<(u32, u3
 /// Immutable O(1) minimal perfect hash map over byte / UTF-8 keys.
 ///
 /// Keys are stored in a single contiguous byte buffer (`key_data`) indexed by `(offset, len)`
-/// spans in slot order, guaranteeing zero heap allocations, zero chains, and zero probing on
-/// every `get_bytes`, `get_str`, `contains_key`, and `get_index` call.
+/// spans in slot order, guaranteeing zero heap allocations, zero hardware divisions, zero chains,
+/// and zero probing on every `get_bytes`, `get_str`, `contains_key`, and `get_index` call.
 pub struct PhfMap<V> {
     priv key: u64,
+    priv disps_mask: u64,
+    priv disps_recip: u64,
+    priv n_recip: u64,
     priv disps: Vec<(u32, u32)>,
     priv key_data: Vec<u8>,
     priv key_spans: Vec<(u32, u32)>,
@@ -116,6 +185,9 @@ pub struct PhfMap<V> {
 pub fn PhfMap.empty<V>() -> PhfMap<V> {
     PhfMap {
         key: 0u64,
+        disps_mask: std.u64.MAX,
+        disps_recip: 0u64,
+        n_recip: 0u64,
         disps: Vec.new<(u32, u32)>(),
         key_data: Vec.new<u8>(),
         key_spans: Vec.new<(u32, u32)>(),
@@ -128,15 +200,20 @@ pub fn PhfMap.from_strs_seeded<V: std.Storable>(keys: [str], move values: Vec<V>
     if keys.len != values.len() {
         fail PhfError.LengthMismatch { keys_len: keys.len, values_len: values.len() }
     }
-    let state: HashState = generate_strs_seeded(keys, seed)?
-    let (key_data, key_spans) = pack_strs_by_map(keys, state.map.view_of())?
-    let perm_values: Vec<V> = permute_values_move(move values, state.map.view_of())?
+    let (state, total_bytes) = generate_strs_seeded_with_len(keys, seed)?
+    let (key_data, key_spans) = pack_strs_by_map_known_len(keys, state.map.view_of(), total_bytes)?
+    permute_values_in_place(mut values, state.map.view_of())?
+    let d_len: u64 = state.disps.len()
+    let n: u64 = values.len()
     PhfMap {
         key: state.key,
+        disps_mask: pow2_mask_or_max(d_len),
+        disps_recip: barrett_recip_u32(d_len),
+        n_recip: barrett_recip_u32(n),
         disps: state.disps,
         key_data,
         key_spans,
-        values: perm_values,
+        values,
     }
 }
 
@@ -162,15 +239,20 @@ pub fn PhfMap.from_bytes_seeded<V: std.Storable>(keys: [Vec<u8>], move values: V
     if keys.len != values.len() {
         fail PhfError.LengthMismatch { keys_len: keys.len, values_len: values.len() }
     }
-    let state: HashState = generate_bytes_seeded(keys, seed)?
-    let (key_data, key_spans) = pack_bytes_by_map(keys, state.map.view_of())?
-    let perm_values: Vec<V> = permute_values_move(move values, state.map.view_of())?
+    let (state, total_bytes) = generate_bytes_seeded_with_len(keys, seed)?
+    let (key_data, key_spans) = pack_bytes_by_map_known_len(keys, state.map.view_of(), total_bytes)?
+    permute_values_in_place(mut values, state.map.view_of())?
+    let d_len: u64 = state.disps.len()
+    let n: u64 = values.len()
     PhfMap {
         key: state.key,
+        disps_mask: pow2_mask_or_max(d_len),
+        disps_recip: barrett_recip_u32(d_len),
+        n_recip: barrett_recip_u32(n),
         disps: state.disps,
         key_data,
         key_spans,
-        values: perm_values,
+        values,
     }
 }
 
@@ -187,85 +269,113 @@ pub fn PhfMap.from_raw<V>(
     move key_spans: Vec<(u32, u32)>,
     move values: Vec<V>,
 ) -> PhfMap<V> fails { PhfError } {
-    validate_flat_storage(values.len(), disps.len(), key_data.len(), key_spans.view_of())?
-    PhfMap { key, disps, key_data, key_spans, values }
+    let n: u64 = values.len()
+    let d_len: u64 = disps.len()
+    validate_flat_storage(n, d_len, key_data.len(), key_spans.view_of())?
+    PhfMap {
+        key,
+        disps_mask: pow2_mask_or_max(d_len),
+        disps_recip: barrett_recip_u32(d_len),
+        n_recip: barrett_recip_u32(n),
+        disps,
+        key_data,
+        key_spans,
+        values,
+    }
 }
 
 /// Number of entries in the map.
-@inline
+@inline(always)
 pub fn PhfMap.len<V>(m: PhfMap<V>) -> u64 {
     m.values.len()
 }
 
 /// Returns `true` if the map contains no entries.
-@inline
+@inline(always)
 pub fn PhfMap.is_empty<V>(m: PhfMap<V>) -> bool {
     m.values.is_empty()
 }
 
 /// SipHash-1-3 key used by this map.
-@inline
+@inline(always)
 pub fn PhfMap.hash_key<V>(m: PhfMap<V>) -> u64 {
     m.key
 }
 
 /// Borrow the displacement table slice.
-@inline
+@inline(always)
 pub fn PhfMap.disps_view<V>(m: PhfMap<V>) -> [(u32, u32)] {
     m.disps.view_of()
 }
 
 /// Borrow the contiguous key payload buffer.
-@inline
+@inline(always)
 pub fn PhfMap.key_data_view<V>(m: PhfMap<V>) -> [u8] {
     m.key_data.view_of()
 }
 
 /// Borrow the `(offset, len)` key span table in slot order.
-@inline
+@inline(always)
 pub fn PhfMap.key_spans_view<V>(m: PhfMap<V>) -> [(u32, u32)] {
     m.key_spans.view_of()
 }
 
 /// Borrow all values in slot order without cloning.
-@inline
+@inline(always)
 pub fn PhfMap.values_view<V>(m: PhfMap<V>) -> [V] {
     m.values.view_of()
 }
 
-/// O(1) zero-allocation slot lookup for byte slice `k`.
-@inline
+/// O(1) zero-allocation, zero-division slot lookup for byte slice `k`.
+@inline(always)
+@overflow(wrap)
 pub fn PhfMap.get_index_bytes<V>(m: PhfMap<V>, k: [u8]) -> Option<u32> {
-    let n: u64 = m.values.len()
-    if n == 0u64 {
+    let spans: [(u32, u32)] = m.key_spans.view_of()
+    let disps: [(u32, u32)] = m.disps.view_of()
+    let kd: [u8] = m.key_data.view_of()
+    let n: u64 = spans.len
+    let d_len: u64 = disps.len
+    if n == 0u64 || d_len == 0u64 {
         return Option<u32>.None
     }
-    let h: Hashes = siphash13(m.key, k)
-    let slot_u32: u32 = get_index(h, m.disps.view_of(), n)
-    let slot: u64 = slot_u32.to_u64()
-    let sp: (u32, u32) = m.key_spans[slot]
-    let off: u64 = sp.0.to_u64()
-    let klen: u64 = sp.1.to_u64()
-    if klen != k.len {
+    let raw: u64 = siphash13_u64_k0(m.key, k)
+    let g: u64 = raw >> 42u64
+    let d_idx: u64 = if m.disps_mask != std.u64.MAX {
+        g & m.disps_mask
+    } else {
+        fast_rem_u32(g.to_u32(), d_len, m.disps_recip)
+    }
+    if d_idx >= d_len {
         return Option<u32>.None
     }
-    let stored: [u8] = m.key_data.view_of()[off..(off + klen)]
-    if std.bytes.eq(stored, k) {
-        Option<u32>.Some(slot_u32)
+    let pair: (u32, u32) = disps[d_idx]
+    let f1: u32 = ((raw >> 21u64) & SPLIT_MASK_21).to_u32()
+    let f2: u32 = (raw & SPLIT_MASK_21).to_u32()
+    let disp: u32 = pair.1 + f1 * pair.0 + f2
+    let slot: u64 = fast_rem_u32(disp, n, m.n_recip)
+    if slot >= n {
+        return Option<u32>.None
+    }
+    let sp: (u32, u32) = spans[slot]
+    if sp.1.to_u64() != k.len {
+        return Option<u32>.None
+    }
+    if fast_eq_at(kd, sp.0.to_u64(), k) {
+        Option<u32>.Some(slot.to_u32())
     } else {
         Option<u32>.None
     }
 }
 
 /// O(1) zero-allocation slot lookup for UTF-8 string `k`.
-@inline
+@inline(always)
 pub fn PhfMap.get_index<V>(m: PhfMap<V>, k: str) -> Option<u32> {
     let kb: [u8] = k
     m.get_index_bytes(kb)
 }
 
 /// O(1) zero-allocation value lookup by byte slice `k`, returning a read-only `view V`.
-@inline
+@inline(always)
 pub fn PhfMap.get_bytes<V>(m: PhfMap<V>, k: [u8]) -> Option<view V> {
     if m.get_index_bytes(k) is .Some(slot) {
         m.values.get_view(slot.to_u64())
@@ -275,37 +385,69 @@ pub fn PhfMap.get_bytes<V>(m: PhfMap<V>, k: [u8]) -> Option<view V> {
 }
 
 /// O(1) zero-allocation value lookup by UTF-8 string `k`, returning a read-only `view V`.
-@inline
+@inline(always)
 pub fn PhfMap.get_str<V>(m: PhfMap<V>, k: str) -> Option<view V> {
     let kb: [u8] = k
     m.get_bytes(kb)
 }
 
-/// O(1) value lookup by byte slice `k`, returning a cloned `V`.
-@inline
+/// O(1) zero-division value lookup by byte slice `k`, returning a cloned `V` directly in one step.
+@inline(always)
+@overflow(wrap)
 pub fn PhfMap.get_bytes_cloned<V: std.Clone>(m: PhfMap<V>, k: [u8]) -> Option<V> {
-    if m.get_index_bytes(k) is .Some(slot) {
-        m.values.get_cloned(slot.to_u64())
+    let vals: [V] = m.values.view_of()
+    let spans: [(u32, u32)] = m.key_spans.view_of()
+    let disps: [(u32, u32)] = m.disps.view_of()
+    let kd: [u8] = m.key_data.view_of()
+    let n: u64 = vals.len
+    let d_len: u64 = disps.len
+    if n == 0u64 || spans.len != n || d_len == 0u64 {
+        return Option<V>.None
+    }
+    let raw: u64 = siphash13_u64_k0(m.key, k)
+    let g: u64 = raw >> 42u64
+    let d_idx: u64 = if m.disps_mask != std.u64.MAX {
+        g & m.disps_mask
+    } else {
+        fast_rem_u32(g.to_u32(), d_len, m.disps_recip)
+    }
+    if d_idx >= d_len {
+        return Option<V>.None
+    }
+    let pair: (u32, u32) = disps[d_idx]
+    let f1: u32 = ((raw >> 21u64) & SPLIT_MASK_21).to_u32()
+    let f2: u32 = (raw & SPLIT_MASK_21).to_u32()
+    let disp: u32 = pair.1 + f1 * pair.0 + f2
+    let slot: u64 = fast_rem_u32(disp, n, m.n_recip)
+    if slot >= n {
+        return Option<V>.None
+    }
+    let sp: (u32, u32) = spans[slot]
+    if sp.1.to_u64() != k.len {
+        return Option<V>.None
+    }
+    if fast_eq_at(kd, sp.0.to_u64(), k) {
+        Option<V>.Some(vals[slot].clone())
     } else {
         Option<V>.None
     }
 }
 
 /// O(1) value lookup by UTF-8 string `k`, returning a cloned `V`.
-@inline
+@inline(always)
 pub fn PhfMap.get_str_cloned<V: std.Clone>(m: PhfMap<V>, k: str) -> Option<V> {
     let kb: [u8] = k
     m.get_bytes_cloned(kb)
 }
 
 /// O(1) zero-allocation membership test for byte slice `k`.
-@inline
+@inline(always)
 pub fn PhfMap.contains_bytes<V>(m: PhfMap<V>, k: [u8]) -> bool {
     m.get_index_bytes(k).is_some()
 }
 
 /// O(1) zero-allocation membership test for UTF-8 string `k`.
-@inline
+@inline(always)
 pub fn PhfMap.contains_key<V>(m: PhfMap<V>, k: str) -> bool {
     m.get_index(k).is_some()
 }
@@ -313,13 +455,18 @@ pub fn PhfMap.contains_key<V>(m: PhfMap<V>, k: str) -> bool {
 /// Borrow the raw key bytes at `slot` (`0..m.len()`).
 @inline
 pub fn PhfMap.key_bytes_at<V>(m: PhfMap<V>, slot: u64) -> Option<[u8]> {
-    if slot >= m.values.len() {
+    let spans: [(u32, u32)] = m.key_spans.view_of()
+    if slot >= spans.len {
         return Option<[u8]>.None
     }
-    let sp: (u32, u32) = m.key_spans[slot]
+    let sp: (u32, u32) = spans[slot]
     let off: u64 = sp.0.to_u64()
     let klen: u64 = sp.1.to_u64()
-    Option<[u8]>.Some(m.key_data.view_of()[off..(off + klen)])
+    let kd: [u8] = m.key_data.view_of()
+    if off > kd.len || klen > kd.len - off {
+        return Option<[u8]>.None
+    }
+    Option<[u8]>.Some(kd[off..(off + klen)])
 }
 
 /// Borrow the value at `slot` (`0..m.len()`).
@@ -336,25 +483,36 @@ pub fn PhfMap.iter<V>(m: PhfMap<V>) -> std.Range {
 
 /// Visit every `(key_bytes, value)` entry in slot order without allocating.
 pub fn PhfMap.for_each<V>(m: PhfMap<V>, f: |[u8], V| -> ()) {
-    let n: u64 = m.values.len()
+    let vals: [V] = m.values.view_of()
+    let spans: [(u32, u32)] = m.key_spans.view_of()
+    let n: u64 = vals.len
+    if spans.len != n {
+        return
+    }
     let kd: [u8] = m.key_data.view_of()
     for i in 0u64..n {
-        let sp: (u32, u32) = m.key_spans[i]
+        let sp: (u32, u32) = spans[i]
         let off: u64 = sp.0.to_u64()
         let klen: u64 = sp.1.to_u64()
-        f(kd[off..(off + klen)], m.values[i])
+        if off <= kd.len && klen <= kd.len - off {
+            f(kd[off..(off + klen)], vals[i])
+        }
     }
 }
 
 /// Collect all keys as owned UTF-8 strings in slot order.
 pub fn PhfMap.keys<V>(m: PhfMap<V>) -> Vec<str> fails { PhfError } {
-    let n: u64 = m.values.len()
+    let spans: [(u32, u32)] = m.key_spans.view_of()
+    let n: u64 = spans.len
     let out: Vec<str> = Vec.with_capacity<str>(n)
     let kd: [u8] = m.key_data.view_of()
     for i in 0u64..n {
-        let sp: (u32, u32) = m.key_spans[i]
+        let sp: (u32, u32) = spans[i]
         let off: u64 = sp.0.to_u64()
         let klen: u64 = sp.1.to_u64()
+        if off > kd.len || klen > kd.len - off {
+            fail PhfError.CorruptTable { reason: "key span out of bounds" }
+        }
         let s: str = std.text.from_utf8_slice(kd[off..(off + klen)]) catch {
             std.Malformed { .. } => fail PhfError.InvalidUtf8,
         }
@@ -365,24 +523,28 @@ pub fn PhfMap.keys<V>(m: PhfMap<V>) -> Vec<str> fails { PhfError } {
 
 /// Collect all keys as owned `Vec<u8>` buffers in slot order.
 pub fn PhfMap.keys_bytes<V>(m: PhfMap<V>) -> Vec<Vec<u8>> {
-    let n: u64 = m.values.len()
+    let spans: [(u32, u32)] = m.key_spans.view_of()
+    let n: u64 = spans.len
     let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(n)
     let kd: [u8] = m.key_data.view_of()
     for i in 0u64..n {
-        let sp: (u32, u32) = m.key_spans[i]
+        let sp: (u32, u32) = spans[i]
         let off: u64 = sp.0.to_u64()
         let klen: u64 = sp.1.to_u64()
-        out.push(std.slice.to_vec(kd[off..(off + klen)]))
+        if off <= kd.len && klen <= kd.len - off {
+            out.push(std.slice.to_vec(kd[off..(off + klen)]))
+        }
     }
     out
 }
 
 /// Collect cloned copies of all values in slot order.
 pub fn PhfMap.values<V: std.Clone>(m: PhfMap<V>) -> Vec<V> {
-    let n: u64 = m.values.len()
+    let vals: [V] = m.values.view_of()
+    let n: u64 = vals.len
     let out: Vec<V> = Vec.with_capacity<V>(n)
     for i in 0u64..n {
-        out.push(m.values[i].clone())
+        out.push(vals[i].clone())
     }
     out
 }
@@ -394,6 +556,9 @@ pub fn PhfMap.values<V: std.Clone>(m: PhfMap<V>) -> Vec<V> {
 /// during lookup via SWAR on-the-fly ASCII lowercasing.
 pub struct AsciiCaseInsensitiveMap<V> {
     priv key: u64,
+    priv disps_mask: u64,
+    priv disps_recip: u64,
+    priv n_recip: u64,
     priv disps: Vec<(u32, u32)>,
     priv key_data: Vec<u8>,
     priv key_spans: Vec<(u32, u32)>,
@@ -404,6 +569,9 @@ pub struct AsciiCaseInsensitiveMap<V> {
 pub fn AsciiCaseInsensitiveMap.empty<V>() -> AsciiCaseInsensitiveMap<V> {
     AsciiCaseInsensitiveMap {
         key: 0u64,
+        disps_mask: std.u64.MAX,
+        disps_recip: 0u64,
+        n_recip: 0u64,
         disps: Vec.new<(u32, u32)>(),
         key_data: Vec.new<u8>(),
         key_spans: Vec.new<(u32, u32)>(),
@@ -421,15 +589,20 @@ pub fn AsciiCaseInsensitiveMap.from_strs_seeded<V: std.Storable>(
     if keys.len != values.len() {
         fail PhfError.LengthMismatch { keys_len: keys.len, values_len: values.len() }
     }
-    let state: HashState = generate_ascii_ci_strs_seeded(keys, seed)?
-    let (key_data, key_spans) = pack_strs_by_map(keys, state.map.view_of())?
-    let perm_values: Vec<V> = permute_values_move(move values, state.map.view_of())?
+    let (state, total_bytes) = generate_ascii_ci_strs_seeded_with_len(keys, seed)?
+    let (key_data, key_spans) = pack_strs_by_map_known_len(keys, state.map.view_of(), total_bytes)?
+    permute_values_in_place(mut values, state.map.view_of())?
+    let d_len: u64 = state.disps.len()
+    let n: u64 = values.len()
     AsciiCaseInsensitiveMap {
         key: state.key,
+        disps_mask: pow2_mask_or_max(d_len),
+        disps_recip: barrett_recip_u32(d_len),
+        n_recip: barrett_recip_u32(n),
         disps: state.disps,
         key_data,
         key_spans,
-        values: perm_values,
+        values,
     }
 }
 
@@ -456,80 +629,106 @@ pub fn AsciiCaseInsensitiveMap.from_entries<V: std.Storable>(
 }
 
 /// Number of entries in the case-insensitive map.
-@inline
+@inline(always)
 pub fn AsciiCaseInsensitiveMap.len<V>(m: AsciiCaseInsensitiveMap<V>) -> u64 {
     m.values.len()
 }
 
 /// Returns `true` if the map is empty.
-@inline
+@inline(always)
 pub fn AsciiCaseInsensitiveMap.is_empty<V>(m: AsciiCaseInsensitiveMap<V>) -> bool {
     m.values.is_empty()
 }
 
 /// SipHash-1-3 key used by this map.
-@inline
+@inline(always)
 pub fn AsciiCaseInsensitiveMap.hash_key<V>(m: AsciiCaseInsensitiveMap<V>) -> u64 {
     m.key
 }
 
 /// Borrow the displacement table slice.
-@inline
+@inline(always)
 pub fn AsciiCaseInsensitiveMap.disps_view<V>(m: AsciiCaseInsensitiveMap<V>) -> [(u32, u32)] {
     m.disps.view_of()
 }
 
 /// Borrow the contiguous original-case key buffer.
-@inline
+@inline(always)
 pub fn AsciiCaseInsensitiveMap.key_data_view<V>(m: AsciiCaseInsensitiveMap<V>) -> [u8] {
     m.key_data.view_of()
 }
 
 /// Borrow the `(offset, len)` key span table in slot order.
-@inline
+@inline(always)
 pub fn AsciiCaseInsensitiveMap.key_spans_view<V>(m: AsciiCaseInsensitiveMap<V>) -> [(u32, u32)] {
     m.key_spans.view_of()
 }
 
 /// Borrow all values in slot order.
-@inline
+@inline(always)
 pub fn AsciiCaseInsensitiveMap.values_view<V>(m: AsciiCaseInsensitiveMap<V>) -> [V] {
     m.values.view_of()
 }
 
-/// O(1) zero-allocation ASCII case-insensitive slot lookup for bytes `k`.
-@inline
+/// O(1) zero-allocation, zero-division ASCII case-insensitive slot lookup for bytes `k`.
+@inline(always)
+@overflow(wrap)
 pub fn AsciiCaseInsensitiveMap.get_index_bytes<V>(m: AsciiCaseInsensitiveMap<V>, k: [u8]) -> Option<u32> {
-    let n: u64 = m.values.len()
+    let spans: [(u32, u32)] = m.key_spans.view_of()
+    let n: u64 = spans.len
     if n == 0u64 {
         return Option<u32>.None
     }
-    let h: Hashes = siphash13_ascii_lower(m.key, k)
-    let slot_u32: u32 = get_index(h, m.disps.view_of(), n)
-    let slot: u64 = slot_u32.to_u64()
-    let sp: (u32, u32) = m.key_spans[slot]
+    let disps: [(u32, u32)] = m.disps.view_of()
+    let d_len: u64 = disps.len
+    if d_len == 0u64 {
+        return Option<u32>.None
+    }
+    let raw: u64 = siphash13_ascii_lower_u64(m.key, 0u64, k)
+    let g: u64 = raw >> 42u64
+    let d_idx: u64 = if m.disps_mask != std.u64.MAX {
+        g & m.disps_mask
+    } else {
+        fast_rem_u32(g.to_u32(), d_len, m.disps_recip)
+    }
+    if d_idx >= d_len {
+        return Option<u32>.None
+    }
+    let pair: (u32, u32) = disps[d_idx]
+    let f1: u32 = ((raw >> 21u64) & SPLIT_MASK_21).to_u32()
+    let f2: u32 = (raw & SPLIT_MASK_21).to_u32()
+    let disp: u32 = pair.1 + f1 * pair.0 + f2
+    let slot: u64 = fast_rem_u32(disp, n, m.n_recip)
+    if slot >= n {
+        return Option<u32>.None
+    }
+    let sp: (u32, u32) = spans[slot]
     let off: u64 = sp.0.to_u64()
     let klen: u64 = sp.1.to_u64()
     if klen != k.len {
         return Option<u32>.None
     }
-    let stored: [u8] = m.key_data.view_of()[off..(off + klen)]
+    let kd: [u8] = m.key_data.view_of()
+    if off > kd.len || klen > kd.len - off {
+        return Option<u32>.None
+    }
+    let stored: [u8] = kd[off..(off + klen)]
     if eq_ignore_ascii_case_bytes(stored, k) {
-        Option<u32>.Some(slot_u32)
+        Option<u32>.Some(slot.to_u32())
     } else {
         Option<u32>.None
     }
 }
 
 /// O(1) zero-allocation ASCII case-insensitive slot lookup for string `k`.
-@inline
+@inline(always)
 pub fn AsciiCaseInsensitiveMap.get_index<V>(m: AsciiCaseInsensitiveMap<V>, k: str) -> Option<u32> {
     let kb: [u8] = k
     m.get_index_bytes(kb)
 }
 
 /// O(1) zero-allocation ASCII case-insensitive value lookup by bytes `k`.
-@inline
+@inline(always)
 pub fn AsciiCaseInsensitiveMap.get_bytes<V>(m: AsciiCaseInsensitiveMap<V>, k: [u8]) -> Option<view V> {
     if m.get_index_bytes(k) is .Some(slot) {
         m.values.get_view(slot.to_u64())
@@ -539,14 +738,14 @@ pub fn AsciiCaseInsensitiveMap.get_bytes<V>(m: AsciiCaseInsensitiveMap<V>, k: [u
 }
 
 /// O(1) zero-allocation ASCII case-insensitive value lookup by string `k`.
-@inline
+@inline(always)
 pub fn AsciiCaseInsensitiveMap.get_str<V>(m: AsciiCaseInsensitiveMap<V>, k: str) -> Option<view V> {
     let kb: [u8] = k
     m.get_bytes(kb)
 }
 
 /// O(1) ASCII case-insensitive value lookup returning a cloned `V`.
-@inline
+@inline(always)
 pub fn AsciiCaseInsensitiveMap.get_str_cloned<V: std.Clone>(m: AsciiCaseInsensitiveMap<V>, k: str) -> Option<V> {
     if m.get_index(k) is .Some(slot) {
         m.values.get_cloned(slot.to_u64())
@@ -556,13 +755,13 @@ pub fn AsciiCaseInsensitiveMap.get_str_cloned<V: std.Clone>(m: AsciiCaseInsensit
 }
 
 /// O(1) zero-allocation membership check by string `k` (ASCII case-insensitive).
-@inline
+@inline(always)
 pub fn AsciiCaseInsensitiveMap.contains_key<V>(m: AsciiCaseInsensitiveMap<V>, k: str) -> bool {
     m.get_index(k).is_some()
 }
 
 /// O(1) zero-allocation membership check by bytes `k` (ASCII case-insensitive).
-@inline
+@inline(always)
 pub fn AsciiCaseInsensitiveMap.contains_bytes<V>(m: AsciiCaseInsensitiveMap<V>, k: [u8]) -> bool {
     m.get_index_bytes(k).is_some()
 }
@@ -570,13 +769,18 @@ pub fn AsciiCaseInsensitiveMap.contains_bytes<V>(m: AsciiCaseInsensitiveMap<V>, 
 /// Borrow the stored canonical key bytes at `slot`.
 @inline
 pub fn AsciiCaseInsensitiveMap.key_bytes_at<V>(m: AsciiCaseInsensitiveMap<V>, slot: u64) -> Option<[u8]> {
-    if slot >= m.values.len() {
+    let spans: [(u32, u32)] = m.key_spans.view_of()
+    if slot >= spans.len {
         return Option<[u8]>.None
     }
-    let sp: (u32, u32) = m.key_spans[slot]
+    let sp: (u32, u32) = spans[slot]
     let off: u64 = sp.0.to_u64()
     let klen: u64 = sp.1.to_u64()
-    Option<[u8]>.Some(m.key_data.view_of()[off..(off + klen)])
+    let kd: [u8] = m.key_data.view_of()
+    if off > kd.len || klen > kd.len - off {
+        return Option<[u8]>.None
+    }
+    Option<[u8]>.Some(kd[off..(off + klen)])
 }
 
 /// Borrow the value at `slot`.
@@ -587,13 +791,20 @@ pub fn AsciiCaseInsensitiveMap.value_at<V>(m: AsciiCaseInsensitiveMap<V>, slot: 
 
 /// Visit every `(canonical_key_bytes, value)` entry in slot order without allocating.
 pub fn AsciiCaseInsensitiveMap.for_each<V>(m: AsciiCaseInsensitiveMap<V>, f: |[u8], V| -> ()) {
-    let n: u64 = m.values.len()
+    let vals: [V] = m.values.view_of()
+    let spans: [(u32, u32)] = m.key_spans.view_of()
+    let n: u64 = vals.len
+    if spans.len != n {
+        return
+    }
     let kd: [u8] = m.key_data.view_of()
     for i in 0u64..n {
-        let sp: (u32, u32) = m.key_spans[i]
+        let sp: (u32, u32) = spans[i]
         let off: u64 = sp.0.to_u64()
         let klen: u64 = sp.1.to_u64()
-        f(kd[off..(off + klen)], m.values[i])
+        if off <= kd.len && klen <= kd.len - off {
+            f(kd[off..(off + klen)], vals[i])
+        }
     }
 }
 
@@ -601,6 +812,9 @@ pub fn AsciiCaseInsensitiveMap.for_each<V>(m: AsciiCaseInsensitiveMap<V>, f: |[u
 /// (such as `u8..u64`, `i8..i64`, `bool`, `AsciiCaseInsensitive`, or `UncasedStr`).
 pub struct TypedPhfMap<K, V> {
     priv key: u64,
+    priv disps_mask: u64,
+    priv disps_recip: u64,
+    priv n_recip: u64,
     priv disps: Vec<(u32, u32)>,
     priv keys: Vec<K>,
     priv values: Vec<V>,
@@ -610,6 +824,9 @@ pub struct TypedPhfMap<K, V> {
 pub fn TypedPhfMap.empty<K, V>() -> TypedPhfMap<K, V> {
     TypedPhfMap {
         key: 0u64,
+        disps_mask: std.u64.MAX,
+        disps_recip: 0u64,
+        n_recip: 0u64,
         disps: Vec.new<(u32, u32)>(),
         keys: Vec.new<K>(),
         values: Vec.new<V>(),
@@ -626,13 +843,18 @@ pub fn TypedPhfMap.from_parts_seeded<K: PhfHash + std.Eq + std.Storable, V: std.
         fail PhfError.LengthMismatch { keys_len: keys.len(), values_len: values.len() }
     }
     let state: HashState = generate_keys_seeded(keys.view_of(), seed)?
-    let perm_keys: Vec<K> = permute_values_move(move keys, state.map.view_of())?
-    let perm_values: Vec<V> = permute_values_move(move values, state.map.view_of())?
+    permute_values_in_place(mut keys, state.map.view_of())?
+    permute_values_in_place(mut values, state.map.view_of())?
+    let d_len: u64 = state.disps.len()
+    let n: u64 = values.len()
     TypedPhfMap {
         key: state.key,
+        disps_mask: pow2_mask_or_max(d_len),
+        disps_recip: barrett_recip_u32(d_len),
+        n_recip: barrett_recip_u32(n),
         disps: state.disps,
-        keys: perm_keys,
-        values: perm_values,
+        keys,
+        values,
     }
 }
 
@@ -645,36 +867,58 @@ pub fn TypedPhfMap.from_parts<K: PhfHash + std.Eq + std.Storable, V: std.Storabl
 }
 
 /// Number of entries in the typed map.
-@inline
+@inline(always)
 pub fn TypedPhfMap.len<K, V>(m: TypedPhfMap<K, V>) -> u64 {
     m.values.len()
 }
 
 /// Returns `true` if the typed map is empty.
-@inline
+@inline(always)
 pub fn TypedPhfMap.is_empty<K, V>(m: TypedPhfMap<K, V>) -> bool {
     m.values.is_empty()
 }
 
-/// O(1) zero-allocation slot lookup for `k: K`.
-@inline
+/// O(1) zero-allocation, zero-division slot lookup for `k: K`.
+@inline(always)
+@overflow(wrap)
 pub fn TypedPhfMap.get_index<K: PhfHash + std.Eq, V>(m: TypedPhfMap<K, V>, k: K) -> Option<u32> {
-    let n: u64 = m.values.len()
+    let ks: [K] = m.keys.view_of()
+    let n: u64 = ks.len
     if n == 0u64 {
         return Option<u32>.None
     }
-    let h: Hashes = hash_key(k, m.key)
-    let slot_u32: u32 = get_index(h, m.disps.view_of(), n)
-    let slot: u64 = slot_u32.to_u64()
-    if m.keys[slot] == k {
-        Option<u32>.Some(slot_u32)
+    let disps: [(u32, u32)] = m.disps.view_of()
+    let d_len: u64 = disps.len
+    if d_len == 0u64 {
+        return Option<u32>.None
+    }
+    let raw: u64 = hash_key_u64(k, m.key)
+    let g: u64 = raw >> 42u64
+    let d_idx: u64 = if m.disps_mask != std.u64.MAX {
+        g & m.disps_mask
+    } else {
+        fast_rem_u32(g.to_u32(), d_len, m.disps_recip)
+    }
+    if d_idx >= d_len {
+        return Option<u32>.None
+    }
+    let pair: (u32, u32) = disps[d_idx]
+    let f1: u32 = ((raw >> 21u64) & SPLIT_MASK_21).to_u32()
+    let f2: u32 = (raw & SPLIT_MASK_21).to_u32()
+    let disp: u32 = pair.1 + f1 * pair.0 + f2
+    let slot: u64 = fast_rem_u32(disp, n, m.n_recip)
+    if slot >= n {
+        return Option<u32>.None
+    }
+    if ks[slot] == k {
+        Option<u32>.Some(slot.to_u32())
     } else {
         Option<u32>.None
     }
 }
 
 /// O(1) zero-allocation value lookup for `k: K`, returning `Option<view V>`.
-@inline
+@inline(always)
 pub fn TypedPhfMap.get<K: PhfHash + std.Eq, V>(m: TypedPhfMap<K, V>, k: K) -> Option<view V> {
     if m.get_index(k) is .Some(slot) {
         m.values.get_view(slot.to_u64())
@@ -684,7 +928,7 @@ pub fn TypedPhfMap.get<K: PhfHash + std.Eq, V>(m: TypedPhfMap<K, V>, k: K) -> Op
 }
 
 /// O(1) value lookup for `k: K`, returning a cloned `V`.
-@inline
+@inline(always)
 pub fn TypedPhfMap.get_cloned<K: PhfHash + std.Eq, V: std.Clone>(m: TypedPhfMap<K, V>, k: K) -> Option<V> {
     if m.get_index(k) is .Some(slot) {
         m.values.get_cloned(slot.to_u64())
@@ -694,27 +938,32 @@ pub fn TypedPhfMap.get_cloned<K: PhfHash + std.Eq, V: std.Clone>(m: TypedPhfMap<
 }
 
 /// O(1) zero-allocation membership test for `k: K`.
-@inline
+@inline(always)
 pub fn TypedPhfMap.contains_key<K: PhfHash + std.Eq, V>(m: TypedPhfMap<K, V>, k: K) -> bool {
     m.get_index(k).is_some()
 }
 
 /// Borrow keys slice in slot order.
-@inline
+@inline(always)
 pub fn TypedPhfMap.keys_view<K, V>(m: TypedPhfMap<K, V>) -> [K] {
     m.keys.view_of()
 }
 
 /// Borrow values slice in slot order.
-@inline
+@inline(always)
 pub fn TypedPhfMap.values_view<K, V>(m: TypedPhfMap<K, V>) -> [V] {
     m.values.view_of()
 }
 
 /// Visit every `(key, value)` entry in slot order without allocating.
 pub fn TypedPhfMap.for_each<K, V>(m: TypedPhfMap<K, V>, f: |K, V| -> ()) {
-    let n: u64 = m.values.len()
+    let ks: [K] = m.keys.view_of()
+    let vals: [V] = m.values.view_of()
+    let n: u64 = vals.len
+    if ks.len != n {
+        return
+    }
     for i in 0u64..n {
-        f(m.keys[i], m.values[i])
+        f(ks[i], vals[i])
     }
 }

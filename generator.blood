@@ -1,10 +1,15 @@
 /// Deterministic Compress-Hash-Displace (CHD) minimal perfect hash function generator
-/// (Belazzougui, Botelho & Dietzfelbinger, 2009) with O(N) counting-sort bucket ordering,
-/// `u64` bitset slot tracking, O(1) amortized singleton placement, and SplitMix64 seed retries.
+/// (Belazzougui, Botelho & Dietzfelbinger, 2009) with:
+/// - Power-of-two bucket counts (`DEFAULT_LAMBDA = 3`) for single-cycle bitmask indexing (`g & mask`)
+/// - 64-way SWAR circular bitset displacement search (tests 64 `d2` slots per bitwise `AND`)
+/// - Zero-division Barrett modular reduction (`fast_rem_u32`)
+/// - Zero-overhead inline duplicate detection during attempt 0 (no extra hash pass or O(N log N) sort)
+/// - Stack-resident bucket metadata & bitset fast path (`n <= 1536`) for minimal heap allocations
+/// - 100% BIR-proved inner loops (zero bounds checks), O(N) counting sort, and SplitMix64 retries.
 namespace phf
 
-/// Average number of keys per displacement bucket (`lambda = 5`).
-pub const DEFAULT_LAMBDA: u64 = 5u64
+/// Average number of keys per displacement bucket (`lambda = 3`, matching `rust-phf`).
+pub const DEFAULT_LAMBDA: u64 = 3u64
 
 /// Default deterministic seed for `generate_bytes` / `generate_strs` / runtime builders.
 pub const DEFAULT_SEED: u64 = 1234567890u64
@@ -12,11 +17,12 @@ pub const DEFAULT_SEED: u64 = 1234567890u64
 /// Maximum number of SipHash-1-3 candidate keys tried before reporting `PhfError.GenerationFailed`.
 pub const MAX_ATTEMPTS: u64 = 1024u64
 
-/// Maximum `d2` window tried per `d1` on large tables (`n > 128`) before jumping to a new `d1`.
-priv const LARGE_D2_WINDOW: u64 = 256u64
+/// Maximum `d1` jumps tried per bucket on large tables before trying a fresh SipHash key.
+priv const MAX_D1_LARGE: u64 = 128u64
 
-/// Fixed key used exclusively for O(N log N) duplicate-key detection prior to CHD generation.
-priv const DUP_CHECK_KEY: u64 = 0x517c_c1b7_2722_0a95u64
+/// Maximum `n` whose bucket metadata (`buckets_len <= 512`) and circular `free_bits` (`<= 64` words)
+/// live entirely on the stack (~6.5 KiB total, 100% WASM32-safe, zero scratch heap allocations).
+priv const STACK_FAST_MAX_N: u64 = 1536u64
 
 /// Output of the CHD generator describing a minimal perfect hash bijection over `0..map.len()`.
 @derive(Eq, Show)
@@ -29,222 +35,794 @@ pub struct HashState {
     pub map: Vec<u32>,
 }
 
+/// Internal outcome of one CHD placement attempt.
+@derive(Copy, Eq)
+priv enum SolveStatus {
+    Solved,
+    Retry,
+    HashCollision { first_idx: u64, second_idx: u64, hash_val: u64 },
+}
+
 /// Deterministic SplitMix64 step used for candidate key generation across CHD retries.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn splitmix64_next(mut state: u64) -> u64 {
-    state = state + 0x9e37_79b9_7f4a_7c15u64
+    state += 0x9e37_79b9_7f4a_7c15u64
     let z: u64 = state
     z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
     z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
     z ^ (z >> 31u64)
 }
 
-/// Wrapping 32-bit addition matching `displace(f1, f2, d1, d2) = (f1 * d1 + f2) + d2`.
-@inline
+/// Choose a power-of-two bucket count `>= ceil(n / DEFAULT_LAMBDA)`, capped at `2^22` (width of `g`).
+@inline(always)
 @overflow(wrap)
-priv fn add_wrap_u32(a: u32, b: u32) -> u32 {
-    a + b
+priv fn choose_buckets_len(n: u64) -> u64 {
+    if n == 0u64 {
+        return 0u64
+    }
+    let target: u64 = (n + DEFAULT_LAMBDA - 1u64) / DEFAULT_LAMBDA
+    let p: u64 = 1u64
+    let cap: u64 = 1u64 << 22u64
+    while p < target && p < cap {
+        p = p << 1u64
+    }
+    p
 }
 
-/// Reusable scratch buffers for the CHD solver so retry attempts perform zero extra allocations.
+/// Extract the 21-bit `f1` component from a raw 64-bit SipHash digest.
+@inline(always)
+@overflow(wrap)
+priv fn hash_f1(h: u64) -> u32 {
+    ((h >> 21u64) & SPLIT_MASK_21).to_u32()
+}
+
+/// Extract the 21-bit `f2` component from a raw 64-bit SipHash digest.
+@inline(always)
+@overflow(wrap)
+priv fn hash_f2(h: u64) -> u32 {
+    (h & SPLIT_MASK_21).to_u32()
+}
+
+/// Extract the bucket index from a raw 64-bit SipHash digest using power-of-two `b_mask`.
+@inline(always)
+@overflow(wrap)
+priv fn hash_bucket(h: u64, b_mask: u64) -> u64 {
+    (h >> 42u64) & b_mask
+}
+
+/// Load a 64-bit unaligned window starting at `bit_pos` from circular doubled `free_bits`.
+@inline(always)
+@overflow(wrap)
+priv fn load_window64(free_bits: [u64], bit_pos: u64) -> u64 {
+    let w: u64 = bit_pos >> 6u64
+    let sh: u64 = bit_pos & 63u64
+    let flen: u64 = free_bits.len
+    if sh == 0u64 {
+        if w < flen { free_bits[w] } else { 0u64 }
+    } else if w + 1u64 < flen {
+        (free_bits[w] >> sh) | (free_bits[w + 1u64] << (64u64 - sh))
+    } else {
+        0u64
+    }
+}
+
+/// Clear both `slot` and its circular mirror `slot + n` in doubled `free_bits`.
+@inline(always)
+@overflow(wrap)
+priv fn clear_free_both(mut free_bits: [u64], slot: u64, n: u64) {
+    let flen: u64 = free_bits.len
+    let w1: u64 = slot >> 6u64
+    if w1 < flen {
+        free_bits[w1] = free_bits[w1] & ~(1u64 << (slot & 63u64))
+    }
+    let s2: u64 = slot + n
+    let w2: u64 = s2 >> 6u64
+    if w2 < flen {
+        free_bits[w2] = free_bits[w2] & ~(1u64 << (s2 & 63u64))
+    }
+}
+
+/// Initialize bits `0..(2 * n)` of `free_bits` to `1` and any trailing bits to `0` word-at-a-time.
+@inline(always)
+@overflow(wrap)
+priv fn init_free_bits(mut free_bits: [u64], n: u64) {
+    let flen: u64 = free_bits.len
+    let total_bits: u64 = n << 1u64
+    let full_w: u64 = total_bits >> 6u64
+    let tail_b: u64 = total_bits & 63u64
+    let limit_full: u64 = if full_w < flen { full_w } else { flen }
+    for w in 0u64..limit_full {
+        free_bits[w] = 0xffff_ffff_ffff_ffffu64
+    }
+    let zero_start: u64 = limit_full
+    if tail_b > 0u64 && full_w < flen {
+        free_bits[full_w] = (1u64 << tail_b) - 1u64
+        zero_start = full_w + 1u64
+    }
+    for w in zero_start..flen {
+        free_bits[w] = 0u64
+    }
+}
+
+/// Reusable compact buffers for CHD solving so retries perform zero extra heap allocations.
+/// For `n <= 1536`, bucket metadata (`counts`, `starts`, `order`) and `free_bits` live on the stack.
 priv struct ChdWorkspace {
     priv n: u64,
     priv buckets_len: u64,
-    priv hashes: Vec<Hashes>,
-    priv bucket_counts: Vec<u32>,
-    priv bucket_starts: Vec<u32>,
-    priv bucket_cursors: Vec<u32>,
-    priv bucket_order: Vec<u32>,
-    priv key_buckets: Vec<u32>,
+    priv b_mask: u64,
+    priv n_recip: u64,
+    priv raw_hashes: Vec<u64>,
     priv bucket_keys: Vec<u32>,
     priv disps: Vec<(u32, u32)>,
     priv map: Vec<u32>,
-    priv occupied: Vec<u64>,
-    priv size_counts: Vec<u32>,
-    priv try_bases: Vec<u32>,
-    priv try_slots: Vec<u32>,
+    /// Heap fallbacks, allocated ONLY when `n > STACK_FAST_MAX_N` (`buckets_len > 512`).
+    priv counts_heap: Vec<u32>,
+    priv starts_heap: Vec<u32>,
+    priv order_heap: Vec<u32>,
+    priv free_bits_heap: Vec<u64>,
 }
 
+@overflow(wrap)
 priv fn ChdWorkspace.new(n: u64) -> ChdWorkspace {
-    let buckets_len: u64 = if n == 0u64 {
-        0u64
+    let buckets_len: u64 = choose_buckets_len(n)
+    let b_mask: u64 = if buckets_len > 0u64 { buckets_len - 1u64 } else { 0u64 }
+    let n_recip: u64 = barrett_recip_u32(n)
+    let use_heap: bool = n > STACK_FAST_MAX_N || buckets_len > 512u64
+    let counts_heap: Vec<u32> = if use_heap { Vec.filled<u32>(buckets_len, 0u32) } else { Vec.new<u32>() }
+    let starts_heap: Vec<u32> = if use_heap { Vec.filled<u32>(buckets_len, 0u32) } else { Vec.new<u32>() }
+    let order_heap: Vec<u32> = if use_heap { Vec.filled<u32>(buckets_len, 0u32) } else { Vec.new<u32>() }
+    let free_bits_heap: Vec<u64> = if use_heap {
+        let double_words: u64 = ((n << 1u64) >> 6u64) + 2u64
+        Vec.filled<u64>(double_words, 0u64)
     } else {
-        (n + DEFAULT_LAMBDA - 1u64) / DEFAULT_LAMBDA
+        Vec.new<u64>()
     }
-    let words_len: u64 = (n + 63u64) / 64u64
-    let zero_h: Hashes = Hashes { g: 0u32, f1: 0u32, f2: 0u32 }
     ChdWorkspace {
         n,
         buckets_len,
-        hashes: Vec.filled<Hashes>(n, zero_h),
-        bucket_counts: Vec.filled<u32>(buckets_len, 0u32),
-        bucket_starts: Vec.filled<u32>(buckets_len, 0u32),
-        bucket_cursors: Vec.filled<u32>(buckets_len, 0u32),
-        bucket_order: Vec.filled<u32>(buckets_len, 0u32),
-        key_buckets: Vec.filled<u32>(n, 0u32),
+        b_mask,
+        n_recip,
+        raw_hashes: Vec.filled<u64>(n, 0u64),
         bucket_keys: Vec.filled<u32>(n, 0u32),
         disps: Vec.filled<(u32, u32)>(buckets_len, (0u32, 0u32)),
         map: Vec.filled<u32>(n, 0u32),
-        occupied: Vec.filled<u64>(words_len, 0u64),
-        size_counts: Vec.with_capacity<u32>(32u64),
-        try_bases: Vec.with_capacity<u32>(32u64),
-        try_slots: Vec.with_capacity<u32>(32u64),
+        counts_heap,
+        starts_heap,
+        order_heap,
+        free_bits_heap,
     }
 }
 
-/// Bitset probe: returns `true` if `slot` is already occupied.
-@inline
-priv fn bitset_get(occupied: [u64], slot: u64) -> bool {
-    (occupied[slot >> 6u64] & (1u64 << (slot & 63u64))) != 0u64
+/// Scan unvisited buckets `start_ord..buckets_len` for any pair sharing an identical 64-bit hash.
+@cold
+@overflow(wrap)
+priv fn scan_remaining_hash_dups(
+    hashes: [u64],
+    counts: [u32],
+    starts: [u32],
+    order: [u32],
+    bkeys: [u32],
+    buckets_len: u64,
+    start_ord: u64,
+) -> SolveStatus {
+    let n: u64 = hashes.len
+    if bkeys.len != n
+        || counts.len < buckets_len
+        || starts.len < buckets_len
+        || order.len < buckets_len
+        || start_ord > buckets_len
+    {
+        return SolveStatus.Retry
+    }
+    for ord_i in start_ord..buckets_len {
+        let b_idx: u64 = order[ord_i].to_u64()
+        if b_idx >= buckets_len {
+            continue
+        }
+        let b_len: u64 = counts[b_idx].to_u64()
+        if b_len <= 1u64 {
+            break
+        }
+        let b_end: u64 = starts[b_idx].to_u64()
+        if b_end < b_len || b_end > n {
+            continue
+        }
+        let b_start: u64 = b_end - b_len
+        for p in 0u64..b_len {
+            let idx_p: u64 = b_start + p
+            if idx_p >= n {
+                break
+            }
+            let kp: u64 = bkeys[idx_p].to_u64()
+            if kp >= n {
+                continue
+            }
+            let hp: u64 = hashes[kp]
+            for q in (p + 1u64)..b_len {
+                let idx_q: u64 = b_start + q
+                if idx_q >= n {
+                    break
+                }
+                let kq: u64 = bkeys[idx_q].to_u64()
+                if kq < n && hashes[kq] == hp {
+                    return SolveStatus.HashCollision {
+                        first_idx: kp,
+                        second_idx: kq,
+                        hash_val: hp,
+                    }
+                }
+            }
+        }
+    }
+    SolveStatus.Retry
 }
 
-/// Bitset mark: sets `slot` as occupied.
-@inline
-priv fn bitset_set(mut occupied: [u64], slot: u64) {
-    let w: u64 = slot >> 6u64
-    occupied[w] = occupied[w] | (1u64 << (slot & 63u64))
+/// Cold fallback for astronomically rare buckets with `b_len > 32`.
+@cold
+@overflow(wrap)
+priv fn place_huge_bucket(
+    hashes: [u64],
+    bkeys: [u32],
+    b_start: u64,
+    b_len: u64,
+    b_idx: u64,
+    n: u64,
+    n_recip: u64,
+    words_len: u64,
+    last_mask: u64,
+    d1_limit: u64,
+    word_cursor: u64,
+    check_dups: bool,
+    mut free_bits: [u64],
+    mut disps: [(u32, u32)],
+    mut map: [u32],
+) -> SolveStatus {
+    if b_len == 0u64 || b_start > bkeys.len || b_len > bkeys.len - b_start {
+        return SolveStatus.Retry
+    }
+    let keys_v: Vec<u32> = Vec.filled<u32>(b_len, 0u32)
+    let h_v: Vec<u64> = Vec.filled<u64>(b_len, 0u64)
+    let f1_v: Vec<u32> = Vec.filled<u32>(b_len, 0u32)
+    let f2_v: Vec<u32> = Vec.filled<u32>(b_len, 0u32)
+    let base_v: Vec<u32> = Vec.filled<u32>(b_len, 0u32)
+    let bm_v: Vec<u32> = Vec.filled<u32>(b_len, 0u32)
+    let delta_v: Vec<u32> = Vec.filled<u32>(b_len, 0u32)
+
+    let keys_s: [u32] = keys_v.view_of_mut()
+    let h_s: [u64] = h_v.view_of_mut()
+    let f1_s: [u32] = f1_v.view_of_mut()
+    let f2_s: [u32] = f2_v.view_of_mut()
+    let base_s: [u32] = base_v.view_of_mut()
+    let bm_s: [u32] = bm_v.view_of_mut()
+    let delta_s: [u32] = delta_v.view_of_mut()
+    if keys_s.len != b_len
+        || h_s.len != b_len
+        || f1_s.len != b_len
+        || f2_s.len != b_len
+        || base_s.len != b_len
+        || bm_s.len != b_len
+        || delta_s.len != b_len
+    {
+        return SolveStatus.Retry
+    }
+
+    for j in 0u64..b_len {
+        let k_u32: u32 = bkeys[b_start + j]
+        let ku: u64 = k_u32.to_u64()
+        let h: u64 = if ku < hashes.len { hashes[ku] } else { 0u64 }
+        keys_s[j] = k_u32
+        h_s[j] = h
+        f1_s[j] = hash_f1(h)
+        f2_s[j] = hash_f2(h)
+    }
+
+    if check_dups {
+        for p in 0u64..b_len {
+            let hp: u64 = h_s[p]
+            for q in (p + 1u64)..b_len {
+                if h_s[q] == hp {
+                    return SolveStatus.HashCollision {
+                        first_idx: keys_s[p].to_u64(),
+                        second_idx: keys_s[q].to_u64(),
+                        hash_val: hp,
+                    }
+                }
+            }
+        }
+    }
+
+    let dm1: u64 = b_len - 1u64
+    for d1_u64 in 0u64..d1_limit {
+        let d1: u32 = d1_u64.to_u32()
+        let intra_dup: bool = false
+        let max_base: u32 = 0u32
+        for j in 0u64..b_len {
+            let base: u32 = displace(f1_s[j], f2_s[j], d1, 0u32)
+            if base > max_base {
+                max_base = base
+            }
+            let bm: u32 = fast_rem_u32(base, n, n_recip).to_u32()
+            base_s[j] = base
+            for prev in 0u64..j {
+                if bm_s[prev] == bm {
+                    intra_dup = true
+                    break
+                }
+            }
+            if intra_dup {
+                break
+            }
+            bm_s[j] = bm
+        }
+        if intra_dup {
+            continue
+        }
+
+        let bm0: u64 = bm_s[0u64].to_u64()
+        for j in 1u64..b_len {
+            let bmj: u64 = bm_s[j].to_u64()
+            let dl: u64 = if bmj >= bm0 { bmj - bm0 } else { bmj + n - bm0 }
+            delta_s[j - 1u64] = dl.to_u32()
+        }
+
+        let no_wrap: bool = max_base.to_u64() + n <= 0xffff_ffffu64
+        let w: u64 = word_cursor
+        for _ in 0u64..words_len {
+            let raw_w: u64 = if w < free_bits.len { free_bits[w] } else { 0u64 }
+            let cand: u64 = if w + 1u64 == words_len { raw_w & last_mask } else { raw_w }
+            if cand != 0u64 {
+                let base_bit: u64 = w << 6u64
+                for j in 0u64..dm1 {
+                    cand &= load_window64(free_bits, base_bit + delta_s[j].to_u64())
+                    if cand == 0u64 {
+                        break
+                    }
+                }
+                while cand != 0u64 {
+                    let bit: u64 = cand.trailing_zeros()
+                    cand &= cand - 1u64
+                    let s0: u64 = base_bit + bit
+                    let d2_u64: u64 = if s0 >= bm0 { s0 - bm0 } else { s0 + n - bm0 }
+                    let d2: u32 = d2_u64.to_u32()
+                    let ok_wrap: bool = true
+                    if !no_wrap {
+                        for j in 0u64..b_len {
+                            let s_exp_sum: u64 = bm_s[j].to_u64() + d2_u64
+                            let s_exp: u64 = if s_exp_sum >= n { s_exp_sum - n } else { s_exp_sum }
+                            if fast_rem_u32(base_s[j] + d2, n, n_recip) != s_exp {
+                                ok_wrap = false
+                                break
+                            }
+                        }
+                    }
+                    if ok_wrap {
+                        if b_idx < disps.len {
+                            disps[b_idx] = (d1, d2)
+                        }
+                        for j in 0u64..b_len {
+                            let s_sum: u64 = bm_s[j].to_u64() + d2_u64
+                            let s: u64 = if s_sum >= n { s_sum - n } else { s_sum }
+                            clear_free_both(mut free_bits, s, n)
+                            if s < map.len {
+                                map[s] = keys_s[j]
+                            }
+                        }
+                        return SolveStatus.Solved
+                    }
+                }
+            }
+            w += 1u64
+            if w == words_len {
+                w = 0u64
+            }
+        }
+    }
+    SolveStatus.Retry
 }
 
-/// Attempt to solve CHD displacement placement for the current `ws.hashes`.
-priv fn ChdWorkspace.try_solve(mut ws: ChdWorkspace) -> bool {
-    let n: u64 = ws.n
-    let buckets_len: u64 = ws.buckets_len
-    let words_len: u64 = ws.occupied.len()
-
-    // Reset per-attempt scratch buffers in place.
-    for b in 0u64..buckets_len {
-        ws.bucket_counts[b] = 0u32
-        ws.disps[b] = (0u32, 0u32)
+/// Core 64-way SWAR circular-bitset CHD solver operating on flat slices (100% loop-proved).
+@overflow(wrap)
+priv fn try_solve_slices(
+    n: u64,
+    buckets_len: u64,
+    b_mask: u64,
+    n_recip: u64,
+    hashes: [u64],
+    mut counts: [u32],
+    mut starts: [u32],
+    mut order: [u32],
+    mut bkeys: [u32],
+    mut disps: [(u32, u32)],
+    mut map: [u32],
+    mut free_bits: [u64],
+    check_dups: bool,
+) -> SolveStatus {
+    let words_len: u64 = (n + 63u64) >> 6u64
+    if hashes.len != n
+        || bkeys.len != n
+        || map.len != n
+        || counts.len < buckets_len
+        || starts.len < buckets_len
+        || order.len < buckets_len
+        || disps.len != buckets_len
+        || buckets_len == 0u64
+        || b_mask >= buckets_len
+        || free_bits.len < words_len
+    {
+        return SolveStatus.Retry
     }
-    for w in 0u64..words_len {
-        ws.occupied[w] = 0u64
-    }
 
-    // Assign each key to its bucket and count bucket sizes.
+    // 1. Zero bucket counts & disps on retries (on attempt 0 they are freshly zero-initialized).
+    if !check_dups {
+        for b in 0u64..buckets_len {
+            counts[b] = 0u32
+            disps[b] = (0u32, 0u32)
+        }
+    }
+    init_free_bits(mut free_bits, n)
+
+    // 2. Count keys per power-of-two bucket (`g & b_mask`, zero division).
     for i in 0u64..n {
-        let b: u64 = ws.hashes[i].g.to_u64() % buckets_len
-        ws.key_buckets[i] = b.to_u32()
-        ws.bucket_counts[b] = ws.bucket_counts[b] + 1u32
+        let b: u64 = hash_bucket(hashes[i], b_mask)
+        if b < buckets_len {
+            counts[b] = counts[b] + 1u32
+        }
     }
 
-    // Compute flat prefix offsets and maximum bucket size.
+    // 3. Fused prefix sum into `starts` + bucket-size histogram (`size_counts`) + `max_len`.
+    let size_counts: [u32; 32] = [0u32; 32]
     let offset: u32 = 0u32
     let max_len: u64 = 0u64
     for b in 0u64..buckets_len {
-        let cnt: u32 = ws.bucket_counts[b]
-        ws.bucket_starts[b] = offset
-        ws.bucket_cursors[b] = offset
+        let cnt: u32 = counts[b]
+        starts[b] = offset
         offset += cnt
         let cu: u64 = cnt.to_u64()
+        if cu < 32u64 {
+            size_counts[cu] = size_counts[cu] + 1u32
+        }
         if cu > max_len {
             max_len = cu
         }
     }
 
-    // Scatter key indices into one contiguous flat buffer grouped by bucket.
+    // 4. Scatter keys into flat `bkeys`. After scatter, `starts[b]` holds exclusive `end_b`.
     for i in 0u64..n {
-        let b: u64 = ws.key_buckets[i].to_u64()
-        let cur: u64 = ws.bucket_cursors[b].to_u64()
-        ws.bucket_keys[cur] = i.to_u32()
-        ws.bucket_cursors[b] = (cur + 1u64).to_u32()
-    }
-
-    // Stable O(N) counting sort of buckets by descending size.
-    let needed_counts: u64 = max_len + 1u64
-    ws.size_counts.clear()
-    for _ in 0u64..needed_counts {
-        ws.size_counts.push(0u32)
-    }
-    for b in 0u64..buckets_len {
-        let c: u64 = ws.bucket_counts[b].to_u64()
-        ws.size_counts[c] = ws.size_counts[c] + 1u32
-    }
-    let pos: u32 = 0u32
-    let sz: u64 = max_len
-    loop {
-        let c: u32 = ws.size_counts[sz]
-        ws.size_counts[sz] = pos
-        pos += c
-        if sz == 0u64 {
-            break
+        let b: u64 = hash_bucket(hashes[i], b_mask)
+        if b < buckets_len {
+            let cur: u64 = starts[b].to_u64()
+            if cur < n {
+                bkeys[cur] = i.to_u32()
+            }
+            starts[b] = (cur + 1u64).to_u32()
         }
-        sz -= 1u64
-    }
-    for b in 0u64..buckets_len {
-        let c: u64 = ws.bucket_counts[b].to_u64()
-        let dst: u64 = ws.size_counts[c].to_u64()
-        ws.bucket_order[dst] = b.to_u32()
-        ws.size_counts[c] = (dst + 1u64).to_u32()
     }
 
-    // Ensure per-bucket temporary buffers hold at least `max_len` entries.
-    ws.try_bases.clear()
-    ws.try_slots.clear()
-    for _ in 0u64..max_len {
-        ws.try_bases.push(0u32)
-        ws.try_slots.push(0u32)
+    // 5. Stable O(N) counting sort of non-empty buckets by descending size (skips empty buckets).
+    let non_empty: u64 = 0u64
+    if max_len < 32u64 {
+        let pos: u32 = 0u32
+        for k in 0u64..max_len {
+            let sz: u64 = max_len - k
+            if sz < 32u64 {
+                let c: u32 = size_counts[sz]
+                size_counts[sz] = pos
+                pos += c
+            }
+        }
+        non_empty = pos.to_u64()
+        for b in 0u64..buckets_len {
+            let c: u64 = counts[b].to_u64()
+            if c > 0u64 && c < 32u64 {
+                let dst: u64 = size_counts[c].to_u64()
+                if dst < buckets_len {
+                    order[dst] = b.to_u32()
+                }
+                size_counts[c] = (dst + 1u64).to_u32()
+            }
+        }
+    } else {
+        let sc_len: u64 = max_len + 1u64
+        let size_counts_v: Vec<u32> = Vec.filled<u32>(sc_len, 0u32)
+        let sc_s: [u32] = size_counts_v.view_of_mut()
+        for b in 0u64..buckets_len {
+            let c: u64 = counts[b].to_u64()
+            if c < sc_s.len {
+                sc_s[c] = sc_s[c] + 1u32
+            }
+        }
+        let pos: u32 = 0u32
+        for k in 0u64..max_len {
+            let sz: u64 = max_len - k
+            if sz < sc_s.len {
+                let c: u32 = sc_s[sz]
+                sc_s[sz] = pos
+                pos += c
+            }
+        }
+        non_empty = pos.to_u64()
+        for b in 0u64..buckets_len {
+            let c: u64 = counts[b].to_u64()
+            if c > 0u64 && c < sc_s.len {
+                let dst: u64 = sc_s[c].to_u64()
+                if dst < buckets_len {
+                    order[dst] = b.to_u32()
+                }
+                sc_s[c] = (dst + 1u64).to_u32()
+            }
+        }
     }
 
-    let d2_limit: u64 = if n <= 128u64 { n } else if n < LARGE_D2_WINDOW { n } else { LARGE_D2_WINDOW }
+    // 6. Place non-empty buckets from largest to smallest via 64-way SWAR circular bitset.
+    let order_limit: u64 = if non_empty <= buckets_len { non_empty } else { buckets_len }
+    let rem_n: u64 = n & 63u64
+    let last_mask: u64 = if rem_n == 0u64 {
+        0xffff_ffff_ffff_ffffu64
+    } else {
+        (1u64 << rem_n) - 1u64
+    }
+    let d1_limit: u64 = if n < MAX_D1_LARGE { n } else { MAX_D1_LARGE }
     let free_word: u64 = 0u64
+    let word_cursor: u64 = 0u64
 
-    // Place buckets from largest to smallest.
-    for ord_i in 0u64..buckets_len {
-        let b_idx: u64 = ws.bucket_order[ord_i].to_u64()
-        let b_len: u64 = ws.bucket_counts[b_idx].to_u64()
+    // Stack scratch arrays for `3 <= b_len <= 32` (never heap-allocated).
+    let try_keys: [u32; 32] = [0u32; 32]
+    let try_hashes: [u64; 32] = [0u64; 32]
+    let try_f1: [u32; 32] = [0u32; 32]
+    let try_f2: [u32; 32] = [0u32; 32]
+    let try_bases: [u32; 32] = [0u32; 32]
+    let try_bms: [u32; 32] = [0u32; 32]
+    let try_deltas: [u32; 32] = [0u32; 32]
+
+    for ord_i in 0u64..order_limit {
+        let b_idx: u64 = order[ord_i].to_u64()
+        if b_idx >= buckets_len || b_idx >= disps.len {
+            return SolveStatus.Retry
+        }
+        let b_len: u64 = counts[b_idx].to_u64()
         if b_len == 0u64 {
             break
         }
-        let b_start: u64 = ws.bucket_starts[b_idx].to_u64()
+        let b_end: u64 = starts[b_idx].to_u64()
+        if b_end < b_len || b_end > n {
+            return SolveStatus.Retry
+        }
+        let b_start: u64 = b_end - b_len
 
-        // Fast path for singleton buckets: O(1) amortized free-slot scan via bitset trailing_zeros.
+        // Fast path A: Singleton buckets (`b_len == 1`) — O(1) amortized `trailing_zeros`.
         if b_len == 1u64 {
-            while free_word < words_len && ws.occupied[free_word] == 0xffff_ffff_ffff_ffffu64 {
+            while free_word < words_len && free_word < free_bits.len {
+                let raw_fw: u64 = free_bits[free_word]
+                let fw: u64 = if free_word + 1u64 == words_len { raw_fw & last_mask } else { raw_fw }
+                if fw != 0u64 {
+                    break
+                }
                 free_word += 1u64
             }
-            if free_word >= words_len {
-                return false
+            if free_word >= words_len || free_word >= free_bits.len {
+                return SolveStatus.Retry
             }
-            let inv: u64 = ~ws.occupied[free_word]
-            let bit: u64 = inv.trailing_zeros()
+            let raw_fw: u64 = free_bits[free_word]
+            let fw: u64 = if free_word + 1u64 == words_len { raw_fw & last_mask } else { raw_fw }
+            let bit: u64 = fw.trailing_zeros()
             let free_slot: u64 = (free_word << 6u64) | bit
-            if free_slot >= n {
-                return false
+            if free_slot >= n || free_slot >= map.len {
+                return SolveStatus.Retry
             }
-            let key_idx: u32 = ws.bucket_keys[b_start]
-            let kh: Hashes = ws.hashes[key_idx.to_u64()]
-            let f2_mod: u64 = kh.f2.to_u64() % n
+            let key_u32: u32 = bkeys[b_start]
+            let key_u64: u64 = key_u32.to_u64()
+            if key_u64 >= n {
+                return SolveStatus.Retry
+            }
+            let kh_raw: u64 = hashes[key_u64]
+            let f2_u32: u32 = hash_f2(kh_raw)
+            let f2_mod: u64 = fast_rem_u32(f2_u32, n, n_recip)
             let d2_u64: u64 = if free_slot >= f2_mod {
                 free_slot - f2_mod
             } else {
                 free_slot + n - f2_mod
             }
             let d2: u32 = d2_u64.to_u32()
-            let check_slot: u64 = displace(kh.f1, kh.f2, 0u32, d2).to_u64() % n
-            if check_slot == free_slot {
-                ws.occupied[free_word] = ws.occupied[free_word] | (1u64 << bit)
-                ws.disps[b_idx] = (0u32, d2)
-                ws.map[free_slot] = key_idx
+            if f2_u32.to_u64() + d2_u64 <= 0xffff_ffffu64 {
+                if free_word < free_bits.len {
+                    free_bits[free_word] = raw_fw & ~(1u64 << bit)
+                }
+                if b_idx < disps.len {
+                    disps[b_idx] = (0u32, d2)
+                }
+                if free_slot < map.len {
+                    map[free_slot] = key_u32
+                }
                 continue
             }
+            return SolveStatus.Retry
         }
 
-        // General path (`b_len >= 2`, or wraparound fallback for singletons).
-        let placed: bool = false
-        for d1_u64 in 0u64..n {
-            let d1: u32 = d1_u64.to_u32()
+        // Advance word cursor without division to spread placements evenly across the bitset.
+        let start_w: u64 = word_cursor
+        word_cursor += 1u64
+        if word_cursor == words_len {
+            word_cursor = 0u64
+        }
 
-            // Precompute `base_j = f1 * d1 + f2` and reject `d1` early if two keys share `base % n`.
+        // Fast path B: Pair buckets (`b_len == 2`) — 100% in CPU registers, 1 `AND` per 64 slots!
+        if b_len == 2u64 {
+            let k0_u32: u32 = bkeys[b_start]
+            let k1_u32: u32 = bkeys[b_start + 1u64]
+            let k0: u64 = k0_u32.to_u64()
+            let k1: u64 = k1_u32.to_u64()
+            if k0 >= n || k1 >= n {
+                return SolveStatus.Retry
+            }
+            let h0: u64 = hashes[k0]
+            let h1: u64 = hashes[k1]
+            if check_dups && h0 == h1 {
+                return SolveStatus.HashCollision { first_idx: k0, second_idx: k1, hash_val: h0 }
+            }
+            let f1_0: u32 = hash_f1(h0)
+            let f2_0: u32 = hash_f2(h0)
+            let f1_1: u32 = hash_f1(h1)
+            let f2_1: u32 = hash_f2(h1)
+
+            let placed_pair: bool = false
+            for d1_u64 in 0u64..d1_limit {
+                let d1: u32 = d1_u64.to_u32()
+                let base0: u32 = if d1_u64 == 0u64 { f2_0 } else { displace(f1_0, f2_0, d1, 0u32) }
+                let base1: u32 = if d1_u64 == 0u64 { f2_1 } else { displace(f1_1, f2_1, d1, 0u32) }
+                let bm0: u64 = fast_rem_u32(base0, n, n_recip)
+                let bm1: u64 = fast_rem_u32(base1, n, n_recip)
+                if bm0 == bm1 {
+                    continue
+                }
+                let delta: u64 = if bm1 >= bm0 { bm1 - bm0 } else { bm1 + n - bm0 }
+                let no_wrap: bool = base0.to_u64() + n <= 0xffff_ffffu64
+                    && base1.to_u64() + n <= 0xffff_ffffu64
+
+                let w: u64 = start_w
+                for _ in 0u64..words_len {
+                    if w < words_len && w < free_bits.len {
+                        let raw_w: u64 = free_bits[w]
+                        let cand: u64 = if w + 1u64 == words_len { raw_w & last_mask } else { raw_w }
+                        if cand != 0u64 {
+                            let base_bit: u64 = w << 6u64
+                            let hit: u64 = cand & load_window64(free_bits, base_bit + delta)
+                            while hit != 0u64 {
+                                let bit: u64 = hit.trailing_zeros()
+                                hit &= hit - 1u64
+                                let s0: u64 = base_bit + bit
+                                let d2_u64: u64 = if s0 >= bm0 { s0 - bm0 } else { s0 + n - bm0 }
+                                let s1_sum: u64 = bm1 + d2_u64
+                                let s1: u64 = if s1_sum >= n { s1_sum - n } else { s1_sum }
+                                let d2: u32 = d2_u64.to_u32()
+                                if no_wrap
+                                    || (fast_rem_u32(base0 + d2, n, n_recip) == s0
+                                        && fast_rem_u32(base1 + d2, n, n_recip) == s1)
+                                {
+                                    clear_free_both(mut free_bits, s0, n)
+                                    clear_free_both(mut free_bits, s1, n)
+                                    if b_idx < disps.len {
+                                        disps[b_idx] = (d1, d2)
+                                    }
+                                    if s0 < map.len && s1 < map.len {
+                                        map[s0] = k0_u32
+                                        map[s1] = k1_u32
+                                    }
+                                    placed_pair = true
+                                    break
+                                }
+                            }
+                            if placed_pair {
+                                break
+                            }
+                        }
+                    }
+                    w += 1u64
+                    if w == words_len {
+                        w = 0u64
+                    }
+                }
+                if placed_pair {
+                    break
+                }
+            }
+            if !placed_pair {
+                if check_dups {
+                    return scan_remaining_hash_dups(
+                        hashes,
+                        counts,
+                        starts,
+                        order,
+                        bkeys,
+                        order_limit,
+                        ord_i + 1u64,
+                    )
+                }
+                return SolveStatus.Retry
+            }
+            continue
+        }
+
+        // Cold path for astronomically rare huge buckets (`b_len > 32`).
+        if b_len > 32u64 {
+            let res: SolveStatus = place_huge_bucket(
+                hashes,
+                bkeys,
+                b_start,
+                b_len,
+                b_idx,
+                n,
+                n_recip,
+                words_len,
+                last_mask,
+                d1_limit,
+                start_w,
+                check_dups,
+                mut free_bits,
+                mut disps,
+                mut map,
+            )
+            if res is .Solved {
+                continue
+            }
+            if res is .HashCollision { .. } {
+                return res
+            }
+            if check_dups {
+                return scan_remaining_hash_dups(
+                    hashes,
+                    counts,
+                    starts,
+                    order,
+                    bkeys,
+                    order_limit,
+                    ord_i + 1u64,
+                )
+            }
+            return SolveStatus.Retry
+        }
+
+        // Fast path C: General buckets (`3 <= b_len <= 32`) using stack arrays and 64-way SWAR bitset.
+        for j in 0u64..b_len {
+            let k_u32: u32 = bkeys[b_start + j]
+            let ku: u64 = k_u32.to_u64()
+            if ku >= n {
+                return SolveStatus.Retry
+            }
+            let h: u64 = hashes[ku]
+            try_keys[j] = k_u32
+            try_hashes[j] = h
+            try_f2[j] = hash_f2(h)
+        }
+
+        let placed: bool = false
+        let loaded_f1: bool = false
+        let dm1: u64 = b_len - 1u64
+
+        for d1_u64 in 0u64..d1_limit {
+            let d1: u32 = d1_u64.to_u32()
+            if d1_u64 == 1u64 && !loaded_f1 {
+                for j in 0u64..b_len {
+                    try_f1[j] = hash_f1(try_hashes[j])
+                }
+                loaded_f1 = true
+            }
+
             let intra_dup: bool = false
+            let max_base: u32 = 0u32
             for j in 0u64..b_len {
-                let key_idx: u64 = ws.bucket_keys[b_start + j].to_u64()
-                let kh: Hashes = ws.hashes[key_idx]
-                let base: u32 = displace(kh.f1, kh.f2, d1, 0u32)
-                let base_mod: u32 = (base.to_u64() % n).to_u32()
-                ws.try_bases[j] = base
+                let base: u32 = if d1_u64 == 0u64 {
+                    try_f2[j]
+                } else {
+                    displace(try_f1[j], try_f2[j], d1, 0u32)
+                }
+                if base > max_base {
+                    max_base = base
+                }
+                let bm: u32 = fast_rem_u32(base, n, n_recip).to_u32()
+                try_bases[j] = base
                 for prev in 0u64..j {
-                    if ws.try_slots[prev] == base_mod {
+                    if try_bms[prev] == bm {
                         intra_dup = true
                         break
                     }
@@ -252,43 +830,89 @@ priv fn ChdWorkspace.try_solve(mut ws: ChdWorkspace) -> bool {
                 if intra_dup {
                     break
                 }
-                ws.try_slots[j] = base_mod
+                try_bms[j] = bm
             }
+
             if intra_dup {
+                if check_dups && d1_u64 == 0u64 {
+                    for p in 0u64..b_len {
+                        let hp: u64 = try_hashes[p]
+                        for q in (p + 1u64)..b_len {
+                            if try_hashes[q] == hp {
+                                return SolveStatus.HashCollision {
+                                    first_idx: try_keys[p].to_u64(),
+                                    second_idx: try_keys[q].to_u64(),
+                                    hash_val: hp,
+                                }
+                            }
+                        }
+                    }
+                }
                 continue
             }
 
-            // Search `d2` for a collision-free placement against `ws.occupied`.
-            for d2_u64 in 0u64..d2_limit {
-                let d2: u32 = d2_u64.to_u32()
-                let ok: bool = true
-                for j in 0u64..b_len {
-                    let slot: u64 = add_wrap_u32(ws.try_bases[j], d2).to_u64() % n
-                    if bitset_get(ws.occupied.view_of(), slot) {
-                        ok = false
-                        break
-                    }
-                    let slot_u32: u32 = slot.to_u32()
-                    for prev in 0u64..j {
-                        if ws.try_slots[prev] == slot_u32 {
-                            ok = false
+            let bm0: u64 = try_bms[0u64].to_u64()
+            for j in 1u64..b_len {
+                let bmj: u64 = try_bms[j].to_u64()
+                let dl: u64 = if bmj >= bm0 { bmj - bm0 } else { bmj + n - bm0 }
+                try_deltas[j - 1u64] = dl.to_u32()
+            }
+
+            let no_wrap: bool = max_base.to_u64() + n <= 0xffff_ffffu64
+            let w: u64 = start_w
+            for _ in 0u64..words_len {
+                if w < words_len && w < free_bits.len {
+                    let raw_w: u64 = free_bits[w]
+                    let cand: u64 = if w + 1u64 == words_len { raw_w & last_mask } else { raw_w }
+                    if cand != 0u64 {
+                        let base_bit: u64 = w << 6u64
+                        for j in 0u64..dm1 {
+                            cand &= load_window64(free_bits, base_bit + try_deltas[j].to_u64())
+                            if cand == 0u64 {
+                                break
+                            }
+                        }
+                        while cand != 0u64 {
+                            let bit: u64 = cand.trailing_zeros()
+                            cand &= cand - 1u64
+                            let s0: u64 = base_bit + bit
+                            let d2_u64: u64 = if s0 >= bm0 { s0 - bm0 } else { s0 + n - bm0 }
+                            let d2: u32 = d2_u64.to_u32()
+                            let ok_wrap: bool = true
+                            if !no_wrap {
+                                for j in 0u64..b_len {
+                                    let s_sum: u64 = try_bms[j].to_u64() + d2_u64
+                                    let s_exp: u64 = if s_sum >= n { s_sum - n } else { s_sum }
+                                    if fast_rem_u32(try_bases[j] + d2, n, n_recip) != s_exp {
+                                        ok_wrap = false
+                                        break
+                                    }
+                                }
+                            }
+                            if ok_wrap {
+                                if b_idx < disps.len {
+                                    disps[b_idx] = (d1, d2)
+                                }
+                                for j in 0u64..b_len {
+                                    let s_sum: u64 = try_bms[j].to_u64() + d2_u64
+                                    let s: u64 = if s_sum >= n { s_sum - n } else { s_sum }
+                                    clear_free_both(mut free_bits, s, n)
+                                    if s < map.len {
+                                        map[s] = try_keys[j]
+                                    }
+                                }
+                                placed = true
+                                break
+                            }
+                        }
+                        if placed {
                             break
                         }
                     }
-                    if !ok {
-                        break
-                    }
-                    ws.try_slots[j] = slot_u32
                 }
-                if ok {
-                    ws.disps[b_idx] = (d1, d2)
-                    for j in 0u64..b_len {
-                        let s: u64 = ws.try_slots[j].to_u64()
-                        bitset_set(mut ws.occupied.view_of_mut(), s)
-                        ws.map[s] = ws.bucket_keys[b_start + j]
-                    }
-                    placed = true
-                    break
+                w += 1u64
+                if w == words_len {
+                    w = 0u64
                 }
             }
             if placed {
@@ -296,10 +920,63 @@ priv fn ChdWorkspace.try_solve(mut ws: ChdWorkspace) -> bool {
             }
         }
         if !placed {
-            return false
+            if check_dups {
+                return scan_remaining_hash_dups(
+                    hashes,
+                    counts,
+                    starts,
+                    order,
+                    bkeys,
+                    order_limit,
+                    ord_i + 1u64,
+                )
+            }
+            return SolveStatus.Retry
         }
     }
-    true
+    SolveStatus.Solved
+}
+
+/// Dispatch `try_solve_slices` using stack-allocated metadata & bitset for `n <= 1536`,
+/// or the pre-allocated heap buffers for larger tables.
+priv fn ChdWorkspace.try_solve(mut ws: ChdWorkspace, check_dups: bool) -> SolveStatus {
+    if ws.n <= STACK_FAST_MAX_N && ws.buckets_len <= 512u64 {
+        let counts_stack: [u32; 512] = [0u32; 512]
+        let starts_stack: [u32; 512] = [0u32; 512]
+        let order_stack: [u32; 512] = [0u32; 512]
+        let free_stack: [u64; 64] = [0u64; 64]
+        try_solve_slices(
+            ws.n,
+            ws.buckets_len,
+            ws.b_mask,
+            ws.n_recip,
+            ws.raw_hashes.view_of(),
+            mut counts_stack,
+            mut starts_stack,
+            mut order_stack,
+            mut ws.bucket_keys.view_of_mut(),
+            mut ws.disps.view_of_mut(),
+            mut ws.map.view_of_mut(),
+            mut free_stack,
+            check_dups,
+        )
+    } else {
+        try_solve_slices(
+            ws.n,
+            ws.buckets_len,
+            ws.b_mask,
+            ws.n_recip,
+            ws.raw_hashes.view_of(),
+            mut ws.counts_heap.view_of_mut(),
+            mut ws.starts_heap.view_of_mut(),
+            mut ws.order_heap.view_of_mut(),
+            mut ws.bucket_keys.view_of_mut(),
+            mut ws.disps.view_of_mut(),
+            mut ws.map.view_of_mut(),
+            mut ws.free_bits_heap.view_of_mut(),
+            check_dups,
+        )
+    }
 }
 
 /// Extract a finished `HashState` from `ws` without copying `disps` or `map`.
@@ -311,7 +988,7 @@ priv fn ChdWorkspace.into_state(move ws: ChdWorkspace, key: u64) -> HashState {
     }
 }
 
-/// Comparator for `(digest, index)` pairs used by duplicate detection.
+/// Comparator for `(digest, index)` pairs used exclusively by cold 64-bit collision fallback.
 @inline
 priv fn cmp_hash_idx(a: (u64, u64), b: (u64, u64)) -> Ordering {
     match std.Ord.cmp(a.0, b.0) {
@@ -320,7 +997,143 @@ priv fn cmp_hash_idx(a: (u64, u64), b: (u64, u64)) -> Ordering {
     }
 }
 
+/// Cold fallback duplicate scan invoked ONLY on a `2^-64` SipHash collision between distinct keys.
+@cold
+priv fn check_no_dup_u64_fallback(keys: [u64], raw_hashes: [u64]) fails { PhfError } {
+    let n: u64 = keys.len
+    let pairs: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(n)
+    for i in 0u64..n {
+        let h: u64 = if i < raw_hashes.len { raw_hashes[i] } else { 0u64 }
+        pairs.push((h, i))
+    }
+    let ps: [(u64, u64)] = pairs.view_of_mut()
+    std.slice.sort_unstable_by(mut ps) { (a: (u64, u64), b: (u64, u64)) -> Ordering =>
+        cmp_hash_idx(a, b)
+    }
+    let plen: u64 = ps.len
+    for i in 0u64..plen {
+        let j: u64 = i + 1u64
+        while j < plen && ps[j].0 == ps[i].0 {
+            let ia: u64 = ps[i].1
+            let ib: u64 = ps[j].1
+            if ia < n && ib < n && keys[ia] == keys[ib] {
+                fail PhfError.DuplicateKey { first_index: ia, second_index: ib }
+            }
+            j += 1u64
+        }
+    }
+}
+
+/// Cold fallback duplicate scan for byte keys (invoked only on a `2^-64` hash collision).
+@cold
+priv fn check_no_dup_bytes_fallback(keys: [Vec<u8>], raw_hashes: [u64]) fails { PhfError } {
+    let n: u64 = keys.len
+    let pairs: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(n)
+    for i in 0u64..n {
+        let h: u64 = if i < raw_hashes.len { raw_hashes[i] } else { 0u64 }
+        pairs.push((h, i))
+    }
+    let ps: [(u64, u64)] = pairs.view_of_mut()
+    std.slice.sort_unstable_by(mut ps) { (a: (u64, u64), b: (u64, u64)) -> Ordering =>
+        cmp_hash_idx(a, b)
+    }
+    let plen: u64 = ps.len
+    for i in 0u64..plen {
+        let j: u64 = i + 1u64
+        while j < plen && ps[j].0 == ps[i].0 {
+            let ia: u64 = ps[i].1
+            let ib: u64 = ps[j].1
+            if ia < n && ib < n && std.bytes.eq(keys[ia].view_of(), keys[ib].view_of()) {
+                fail PhfError.DuplicateKey { first_index: ia, second_index: ib }
+            }
+            j += 1u64
+        }
+    }
+}
+
+/// Cold fallback duplicate scan for string keys (invoked only on a `2^-64` hash collision).
+@cold
+priv fn check_no_dup_strs_fallback(keys: [str], raw_hashes: [u64]) fails { PhfError } {
+    let n: u64 = keys.len
+    let pairs: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(n)
+    for i in 0u64..n {
+        let h: u64 = if i < raw_hashes.len { raw_hashes[i] } else { 0u64 }
+        pairs.push((h, i))
+    }
+    let ps: [(u64, u64)] = pairs.view_of_mut()
+    std.slice.sort_unstable_by(mut ps) { (a: (u64, u64), b: (u64, u64)) -> Ordering =>
+        cmp_hash_idx(a, b)
+    }
+    let plen: u64 = ps.len
+    for i in 0u64..plen {
+        let j: u64 = i + 1u64
+        while j < plen && ps[j].0 == ps[i].0 {
+            let ia: u64 = ps[i].1
+            let ib: u64 = ps[j].1
+            if ia < n && ib < n && keys[ia] == keys[ib] {
+                fail PhfError.DuplicateKey { first_index: ia, second_index: ib }
+            }
+            j += 1u64
+        }
+    }
+}
+
+/// Cold fallback duplicate scan for ASCII case-insensitive string keys.
+@cold
+priv fn check_no_dup_ascii_ci_fallback(keys: [str], raw_hashes: [u64]) fails { PhfError } {
+    let n: u64 = keys.len
+    let pairs: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(n)
+    for i in 0u64..n {
+        let h: u64 = if i < raw_hashes.len { raw_hashes[i] } else { 0u64 }
+        pairs.push((h, i))
+    }
+    let ps: [(u64, u64)] = pairs.view_of_mut()
+    std.slice.sort_unstable_by(mut ps) { (a: (u64, u64), b: (u64, u64)) -> Ordering =>
+        cmp_hash_idx(a, b)
+    }
+    let plen: u64 = ps.len
+    for i in 0u64..plen {
+        let j: u64 = i + 1u64
+        while j < plen && ps[j].0 == ps[i].0 {
+            let ia: u64 = ps[i].1
+            let ib: u64 = ps[j].1
+            if ia < n && ib < n && eq_ignore_ascii_case_str(keys[ia], keys[ib]) {
+                fail PhfError.DuplicateKey { first_index: ia, second_index: ib }
+            }
+            j += 1u64
+        }
+    }
+}
+
+/// Cold fallback duplicate scan for generic `PhfHash + Eq` keys.
+@cold
+priv fn check_no_dup_generic_fallback<K: std.Eq>(keys: [K], raw_hashes: [u64]) fails { PhfError } {
+    let n: u64 = keys.len
+    let pairs: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(n)
+    for i in 0u64..n {
+        let h: u64 = if i < raw_hashes.len { raw_hashes[i] } else { 0u64 }
+        pairs.push((h, i))
+    }
+    let ps: [(u64, u64)] = pairs.view_of_mut()
+    std.slice.sort_unstable_by(mut ps) { (a: (u64, u64), b: (u64, u64)) -> Ordering =>
+        cmp_hash_idx(a, b)
+    }
+    let plen: u64 = ps.len
+    for i in 0u64..plen {
+        let j: u64 = i + 1u64
+        while j < plen && ps[j].0 == ps[i].0 {
+            let ia: u64 = ps[i].1
+            let ib: u64 = ps[j].1
+            if ia < n && ib < n && keys[ia] == keys[ib] {
+                fail PhfError.DuplicateKey { first_index: ia, second_index: ib }
+            }
+            j += 1u64
+        }
+    }
+}
+
 /// Validate input length fits in `u32` slots.
+@inline(always)
 priv fn check_len_u32(n: u64) fails { PhfError } {
     if n > std.u32.MAX.to_u64() {
         fail PhfError.TooManyKeys { len: n }
@@ -346,166 +1159,81 @@ priv fn trivial_hash_state(n: u64, seed: u64) -> HashState {
     }
 }
 
-/// Detect duplicate `u64` keys in O(N log N) with zero allocations beyond one `(u64, u64)` vec.
-priv fn check_no_dup_u64(keys: [u64]) fails { PhfError } {
-    let n: u64 = keys.len
-    if n <= 1u64 {
-        return
-    }
-    let pairs: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(n)
-    for i in 0u64..n {
-        pairs.push((keys[i], i))
-    }
-    std.slice.sort_unstable_by(mut pairs.view_of_mut()) { (a: (u64, u64), b: (u64, u64)) -> Ordering =>
-        cmp_hash_idx(a, b)
-    }
-    for i in 1u64..n {
-        if pairs[i - 1u64].0 == pairs[i].0 {
-            fail PhfError.DuplicateKey {
-                first_index: pairs[i - 1u64].1,
-                second_index: pairs[i].1,
-            }
-        }
-    }
-}
-
-/// Detect duplicate byte-vector keys in O(N log N) without cloning any key buffer.
-priv fn check_no_dup_bytes(keys: [Vec<u8>]) fails { PhfError } {
-    let n: u64 = keys.len
-    if n <= 1u64 {
-        return
-    }
-    let pairs: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(n)
-    for i in 0u64..n {
-        let h: u64 = siphash13_u64(DUP_CHECK_KEY, 0u64, keys[i].view_of())
-        pairs.push((h, i))
-    }
-    std.slice.sort_unstable_by(mut pairs.view_of_mut()) { (a: (u64, u64), b: (u64, u64)) -> Ordering =>
-        cmp_hash_idx(a, b)
-    }
-    let i: u64 = 0u64
-    while i < n {
-        let j: u64 = i + 1u64
-        while j < n && pairs[j].0 == pairs[i].0 {
-            let idx_a: u64 = pairs[i].1
-            let idx_b: u64 = pairs[j].1
-            if std.bytes.eq(keys[idx_a].view_of(), keys[idx_b].view_of()) {
-                fail PhfError.DuplicateKey { first_index: idx_a, second_index: idx_b }
-            }
-            j += 1u64
-        }
-        i += 1u64
-    }
-}
-
-/// Detect duplicate string keys in O(N log N) without cloning any string.
-priv fn check_no_dup_strs(keys: [str]) fails { PhfError } {
-    let n: u64 = keys.len
-    if n <= 1u64 {
-        return
-    }
-    let pairs: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(n)
-    for i in 0u64..n {
-        let b: [u8] = keys[i]
-        let h: u64 = siphash13_u64(DUP_CHECK_KEY, 0u64, b)
-        pairs.push((h, i))
-    }
-    std.slice.sort_unstable_by(mut pairs.view_of_mut()) { (a: (u64, u64), b: (u64, u64)) -> Ordering =>
-        cmp_hash_idx(a, b)
-    }
-    let i: u64 = 0u64
-    while i < n {
-        let j: u64 = i + 1u64
-        while j < n && pairs[j].0 == pairs[i].0 {
-            let idx_a: u64 = pairs[i].1
-            let idx_b: u64 = pairs[j].1
-            if keys[idx_a] == keys[idx_b] {
-                fail PhfError.DuplicateKey { first_index: idx_a, second_index: idx_b }
-            }
-            j += 1u64
-        }
-        i += 1u64
-    }
-}
-
-/// Detect duplicate ASCII case-insensitive string keys in O(N log N) without allocations per key.
-priv fn check_no_dup_ascii_ci_strs(keys: [str]) fails { PhfError } {
-    let n: u64 = keys.len
-    if n <= 1u64 {
-        return
-    }
-    let pairs: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(n)
-    for i in 0u64..n {
-        let b: [u8] = keys[i]
-        let h: u64 = siphash13_ascii_lower_u64(DUP_CHECK_KEY, 0u64, b)
-        pairs.push((h, i))
-    }
-    std.slice.sort_unstable_by(mut pairs.view_of_mut()) { (a: (u64, u64), b: (u64, u64)) -> Ordering =>
-        cmp_hash_idx(a, b)
-    }
-    let i: u64 = 0u64
-    while i < n {
-        let j: u64 = i + 1u64
-        while j < n && pairs[j].0 == pairs[i].0 {
-            let idx_a: u64 = pairs[i].1
-            let idx_b: u64 = pairs[j].1
-            if eq_ignore_ascii_case_str(keys[idx_a], keys[idx_b]) {
-                fail PhfError.DuplicateKey { first_index: idx_a, second_index: idx_b }
-            }
-            j += 1u64
-        }
-        i += 1u64
-    }
-}
-
-/// Detect duplicate generic `PhfHash + Eq` keys in O(N log N).
-priv fn check_no_dup_generic<K: PhfHash + std.Eq>(keys: [K]) fails { PhfError } {
-    let n: u64 = keys.len
-    if n <= 1u64 {
-        return
-    }
-    let pairs: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(n)
-    for i in 0u64..n {
-        let h: u64 = hash_key_u64(keys[i], DUP_CHECK_KEY)
-        pairs.push((h, i))
-    }
-    std.slice.sort_unstable_by(mut pairs.view_of_mut()) { (a: (u64, u64), b: (u64, u64)) -> Ordering =>
-        cmp_hash_idx(a, b)
-    }
-    let i: u64 = 0u64
-    while i < n {
-        let j: u64 = i + 1u64
-        while j < n && pairs[j].0 == pairs[i].0 {
-            let idx_a: u64 = pairs[i].1
-            let idx_b: u64 = pairs[j].1
-            if keys[idx_a] == keys[idx_b] {
-                fail PhfError.DuplicateKey { first_index: idx_a, second_index: idx_b }
-            }
-            j += 1u64
-        }
-        i += 1u64
-    }
-}
-
 /// Generate a deterministic CHD `HashState` for `u64` keys/pre-hashes using `seed`.
 /// Each entry `hashes[i]` is hashed via `siphash13_for_u64(state.key, hashes[i])` (matching `PhfHash` for `u64`).
 /// Fails with `PhfError.DuplicateKey` if any two entries are equal.
+@overflow(wrap)
 pub fn generate_hash(hashes: [u64], seed: u64) -> HashState fails { PhfError } {
     let n: u64 = hashes.len
     check_len_u32(n)?
-    check_no_dup_u64(hashes)?
     if n <= 1u64 {
         return trivial_hash_state(n, seed)
     }
     let ws: ChdWorkspace = ChdWorkspace.new(n)
     let rng: u64 = seed
-    for _ in 0u64..MAX_ATTEMPTS {
+    for attempt in 0u64..MAX_ATTEMPTS {
         let key: u64 = splitmix64_next(mut rng)
-        for i in 0u64..n {
-            ws.hashes[i] = siphash13_for_u64(key, hashes[i])
+        let rh: [u64] = ws.raw_hashes.view_of_mut()
+        if rh.len == n {
+            for i in 0u64..n {
+                rh[i] = siphash13_word_u64(key, 0u64, hashes[i], 8u64)
+            }
         }
-        if ws.try_solve() {
-            return ws.into_state(key)
+        match ws.try_solve(attempt == 0u64) {
+            .Solved => return ws.into_state(key),
+            .Retry => {},
+            .HashCollision { first_idx, second_idx, .. } => {
+                if first_idx < n && second_idx < n && hashes[first_idx] == hashes[second_idx] {
+                    fail PhfError.DuplicateKey { first_index: first_idx, second_index: second_idx }
+                }
+                check_no_dup_u64_fallback(hashes, ws.raw_hashes.view_of())?
+            },
+        }
+    }
+    fail PhfError.GenerationFailed { attempts: MAX_ATTEMPTS }
+}
+
+/// Internal builder returning `(HashState, total_key_bytes)` for byte-vector keys in one pass.
+@overflow(wrap)
+priv fn generate_bytes_seeded_with_len(keys: [Vec<u8>], seed: u64) -> (HashState, u64) fails { PhfError } {
+    let n: u64 = keys.len
+    check_len_u32(n)?
+    if n == 0u64 {
+        return (trivial_hash_state(0u64, seed), 0u64)
+    }
+    if n == 1u64 {
+        return (trivial_hash_state(1u64, seed), keys[0u64].len())
+    }
+    let ws: ChdWorkspace = ChdWorkspace.new(n)
+    let rng: u64 = seed
+    let total_bytes: u64 = 0u64
+    for attempt in 0u64..MAX_ATTEMPTS {
+        let key: u64 = splitmix64_next(mut rng)
+        let rh: [u64] = ws.raw_hashes.view_of_mut()
+        if rh.len == n {
+            if attempt == 0u64 {
+                for i in 0u64..n {
+                    let kb: [u8] = keys[i].view_of()
+                    total_bytes += kb.len
+                    rh[i] = siphash13_u64_k0(key, kb)
+                }
+            } else {
+                for i in 0u64..n {
+                    rh[i] = siphash13_u64_k0(key, keys[i].view_of())
+                }
+            }
+        }
+        match ws.try_solve(attempt == 0u64) {
+            .Solved => return (ws.into_state(key), total_bytes),
+            .Retry => {},
+            .HashCollision { first_idx, second_idx, .. } => {
+                if first_idx < n && second_idx < n
+                    && std.bytes.eq(keys[first_idx].view_of(), keys[second_idx].view_of())
+                {
+                    fail PhfError.DuplicateKey { first_index: first_idx, second_index: second_idx }
+                }
+                check_no_dup_bytes_fallback(keys, ws.raw_hashes.view_of())?
+            },
         }
     }
     fail PhfError.GenerationFailed { attempts: MAX_ATTEMPTS }
@@ -513,24 +1241,8 @@ pub fn generate_hash(hashes: [u64], seed: u64) -> HashState fails { PhfError } {
 
 /// Generate a deterministic CHD `HashState` for byte-slice keys using an explicit `seed`.
 pub fn generate_bytes_seeded(keys: [Vec<u8>], seed: u64) -> HashState fails { PhfError } {
-    let n: u64 = keys.len
-    check_len_u32(n)?
-    check_no_dup_bytes(keys)?
-    if n <= 1u64 {
-        return trivial_hash_state(n, seed)
-    }
-    let ws: ChdWorkspace = ChdWorkspace.new(n)
-    let rng: u64 = seed
-    for _ in 0u64..MAX_ATTEMPTS {
-        let key: u64 = splitmix64_next(mut rng)
-        for i in 0u64..n {
-            ws.hashes[i] = siphash13(key, keys[i].view_of())
-        }
-        if ws.try_solve() {
-            return ws.into_state(key)
-        }
-    }
-    fail PhfError.GenerationFailed { attempts: MAX_ATTEMPTS }
+    let (st, _) = generate_bytes_seeded_with_len(keys, seed)?
+    st
 }
 
 /// Generate a deterministic CHD `HashState` for byte-slice keys using `DEFAULT_SEED`.
@@ -538,26 +1250,55 @@ pub fn generate_bytes(keys: [Vec<u8>]) -> HashState fails { PhfError } {
     generate_bytes_seeded(keys, DEFAULT_SEED)?
 }
 
-/// Generate a deterministic CHD `HashState` for UTF-8 string keys using an explicit `seed`.
-pub fn generate_strs_seeded(keys: [str], seed: u64) -> HashState fails { PhfError } {
+/// Internal builder returning `(HashState, total_key_bytes)` for UTF-8 string keys in one pass.
+@overflow(wrap)
+priv fn generate_strs_seeded_with_len(keys: [str], seed: u64) -> (HashState, u64) fails { PhfError } {
     let n: u64 = keys.len
     check_len_u32(n)?
-    check_no_dup_strs(keys)?
-    if n <= 1u64 {
-        return trivial_hash_state(n, seed)
+    if n == 0u64 {
+        return (trivial_hash_state(0u64, seed), 0u64)
+    }
+    if n == 1u64 {
+        return (trivial_hash_state(1u64, seed), keys[0u64].len())
     }
     let ws: ChdWorkspace = ChdWorkspace.new(n)
     let rng: u64 = seed
-    for _ in 0u64..MAX_ATTEMPTS {
+    let total_bytes: u64 = 0u64
+    for attempt in 0u64..MAX_ATTEMPTS {
         let key: u64 = splitmix64_next(mut rng)
-        for i in 0u64..n {
-            ws.hashes[i] = siphash13_str(key, keys[i])
+        let rh: [u64] = ws.raw_hashes.view_of_mut()
+        if rh.len == n {
+            if attempt == 0u64 {
+                for i in 0u64..n {
+                    let kb: [u8] = keys[i]
+                    total_bytes += kb.len
+                    rh[i] = siphash13_u64_k0(key, kb)
+                }
+            } else {
+                for i in 0u64..n {
+                    let kb: [u8] = keys[i]
+                    rh[i] = siphash13_u64_k0(key, kb)
+                }
+            }
         }
-        if ws.try_solve() {
-            return ws.into_state(key)
+        match ws.try_solve(attempt == 0u64) {
+            .Solved => return (ws.into_state(key), total_bytes),
+            .Retry => {},
+            .HashCollision { first_idx, second_idx, .. } => {
+                if first_idx < n && second_idx < n && keys[first_idx] == keys[second_idx] {
+                    fail PhfError.DuplicateKey { first_index: first_idx, second_index: second_idx }
+                }
+                check_no_dup_strs_fallback(keys, ws.raw_hashes.view_of())?
+            },
         }
     }
     fail PhfError.GenerationFailed { attempts: MAX_ATTEMPTS }
+}
+
+/// Generate a deterministic CHD `HashState` for UTF-8 string keys using an explicit `seed`.
+pub fn generate_strs_seeded(keys: [str], seed: u64) -> HashState fails { PhfError } {
+    let (st, _) = generate_strs_seeded_with_len(keys, seed)?
+    st
 }
 
 /// Generate a deterministic CHD `HashState` for UTF-8 string keys using `DEFAULT_SEED`.
@@ -565,26 +1306,57 @@ pub fn generate_strs(keys: [str]) -> HashState fails { PhfError } {
     generate_strs_seeded(keys, DEFAULT_SEED)?
 }
 
-/// Generate a deterministic CHD `HashState` for ASCII case-insensitive string keys using `seed`.
-pub fn generate_ascii_ci_strs_seeded(keys: [str], seed: u64) -> HashState fails { PhfError } {
+/// Internal builder returning `(HashState, total_key_bytes)` for ASCII case-insensitive string keys.
+@overflow(wrap)
+priv fn generate_ascii_ci_strs_seeded_with_len(keys: [str], seed: u64) -> (HashState, u64) fails { PhfError } {
     let n: u64 = keys.len
     check_len_u32(n)?
-    check_no_dup_ascii_ci_strs(keys)?
-    if n <= 1u64 {
-        return trivial_hash_state(n, seed)
+    if n == 0u64 {
+        return (trivial_hash_state(0u64, seed), 0u64)
+    }
+    if n == 1u64 {
+        return (trivial_hash_state(1u64, seed), keys[0u64].len())
     }
     let ws: ChdWorkspace = ChdWorkspace.new(n)
     let rng: u64 = seed
-    for _ in 0u64..MAX_ATTEMPTS {
+    let total_bytes: u64 = 0u64
+    for attempt in 0u64..MAX_ATTEMPTS {
         let key: u64 = splitmix64_next(mut rng)
-        for i in 0u64..n {
-            ws.hashes[i] = siphash13_ascii_lower_str(key, keys[i])
+        let rh: [u64] = ws.raw_hashes.view_of_mut()
+        if rh.len == n {
+            if attempt == 0u64 {
+                for i in 0u64..n {
+                    let kb: [u8] = keys[i]
+                    total_bytes += kb.len
+                    rh[i] = siphash13_ascii_lower_u64(key, 0u64, kb)
+                }
+            } else {
+                for i in 0u64..n {
+                    let kb: [u8] = keys[i]
+                    rh[i] = siphash13_ascii_lower_u64(key, 0u64, kb)
+                }
+            }
         }
-        if ws.try_solve() {
-            return ws.into_state(key)
+        match ws.try_solve(attempt == 0u64) {
+            .Solved => return (ws.into_state(key), total_bytes),
+            .Retry => {},
+            .HashCollision { first_idx, second_idx, .. } => {
+                if first_idx < n && second_idx < n
+                    && eq_ignore_ascii_case_str(keys[first_idx], keys[second_idx])
+                {
+                    fail PhfError.DuplicateKey { first_index: first_idx, second_index: second_idx }
+                }
+                check_no_dup_ascii_ci_fallback(keys, ws.raw_hashes.view_of())?
+            },
         }
     }
     fail PhfError.GenerationFailed { attempts: MAX_ATTEMPTS }
+}
+
+/// Generate a deterministic CHD `HashState` for ASCII case-insensitive string keys using `seed`.
+pub fn generate_ascii_ci_strs_seeded(keys: [str], seed: u64) -> HashState fails { PhfError } {
+    let (st, _) = generate_ascii_ci_strs_seeded_with_len(keys, seed)?
+    st
 }
 
 /// Generate a deterministic CHD `HashState` for ASCII case-insensitive string keys using `DEFAULT_SEED`.
@@ -593,22 +1365,32 @@ pub fn generate_ascii_ci_strs(keys: [str]) -> HashState fails { PhfError } {
 }
 
 /// Generate a deterministic CHD `HashState` for any `PhfHash + Eq` key type using `seed`.
+@overflow(wrap)
 pub fn generate_keys_seeded<K: PhfHash + std.Eq>(keys: [K], seed: u64) -> HashState fails { PhfError } {
     let n: u64 = keys.len
     check_len_u32(n)?
-    check_no_dup_generic(keys)?
     if n <= 1u64 {
         return trivial_hash_state(n, seed)
     }
     let ws: ChdWorkspace = ChdWorkspace.new(n)
     let rng: u64 = seed
-    for _ in 0u64..MAX_ATTEMPTS {
+    for attempt in 0u64..MAX_ATTEMPTS {
         let key: u64 = splitmix64_next(mut rng)
-        for i in 0u64..n {
-            ws.hashes[i] = hash_key(keys[i], key)
+        let rh: [u64] = ws.raw_hashes.view_of_mut()
+        if rh.len == n {
+            for i in 0u64..n {
+                rh[i] = hash_key_u64(keys[i], key)
+            }
         }
-        if ws.try_solve() {
-            return ws.into_state(key)
+        match ws.try_solve(attempt == 0u64) {
+            .Solved => return ws.into_state(key),
+            .Retry => {},
+            .HashCollision { first_idx, second_idx, .. } => {
+                if first_idx < n && second_idx < n && keys[first_idx] == keys[second_idx] {
+                    fail PhfError.DuplicateKey { first_index: first_idx, second_index: second_idx }
+                }
+                check_no_dup_generic_fallback(keys, ws.raw_hashes.view_of())?
+            },
         }
     }
     fail PhfError.GenerationFailed { attempts: MAX_ATTEMPTS }
