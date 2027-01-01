@@ -1,8 +1,18 @@
 # phf
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/phf@v0.2.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/phf/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/phf/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/phf@v0.2.0`
+> **Docs & Benchmarks:** [blood-libs.github.io/phf/](https://blood-libs.github.io/phf/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Core, Math & Systems
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.052 ms | 0.071 ms | **Blood 1.35× faster** |
+| WASM32 `Oz` gz | 15.9 KiB | 12.2 KiB | +31% |
+| Native ELF / RSS | 172.9 KiB / 1880 KiB | 318.4 KiB / 2220 KiB | -46% ELF |
+| LLVM Tests | 32/32 passed (0.86s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Pure Blood `v0.0.26` **Minimal Perfect Hash Function (PHF)** toolkit inspired by [`rust-phf/rust-phf`](https://github.com/rust-phf/rust-phf): deterministic **CHD (Compress-Hash-Displace)** table generator, branchless **SipHash-1-3** hash engine, **O(1) zero-allocation** runtime maps/sets (`PhfMap`, `PhfSet`, `OrderedPhfMap`, `OrderedPhfSet`, `AsciiCaseInsensitiveMap`, `TypedPhfMap`), compact **zero-copy binary format** (`PhfBytesTable`), and Blood **`const` source code generator** (`emit_blood_const_table`).
 
@@ -139,7 +149,7 @@ assert state.map[slot.to_u64()] == 2u32
 <!-- blood-libs:benchmarks:start -->
 ## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against upstream Rust crate using identical fixtures, identical FNV-1a 64-bit output checksums (`972069373805317851`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against upstream Rust crate using identical fixtures, identical FNV-1a 64-bit output checksums (`972069373805317851`), ABBA interleaving, and `5×` liveness gates. Full harness and all 340 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** 54-phf Benchmark Workload (Minimal Perfect Hash CHD Build + O(1) Lookups)
 
